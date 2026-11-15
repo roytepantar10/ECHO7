@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Walkie-Talkie / Radio Live Talking (WebRTC microphone); asked at runtime only when the page first requests the mic -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Downloads: only Android 8-9 needs this to write into the public Downloads folder; Android 10+ needs no storage permission -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+    <!-- ECHOSNAP (Story camera): runtime CAMERA permission, asked only when the page requests the camera -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Shadow Hunt: location, asked only when the page requests it. Precise needs FINE; Android requires COARSE to be declared with it.
+         If Shadow Hunt only needs approximate location, delete the FINE line and set AppConfig.SHADOW_HUNT_PRECISE_LOCATION = false -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- In-app ECHO update: lets ECHO hand its own downloaded, verified APK to Android's installer (user still confirms on the native Update screen) -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <application android:label="ECHO" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round"
+        android:usesCleartextTraffic="true" android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale" android:windowSoftInputMode="adjustResize">
+            <!-- Deep link: echo://open just opens the app (singleTask reuses the running activity) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="echo" android:host="open" />
+            </intent-filter>
+        </activity>
+        <!-- Launcher icon switching: exactly ONE alias is enabled at a time (IconSettingsActivity enables the chosen one, then disables the rest). -->
+        <activity-alias android:name=".IconDefault" android:targetActivity=".MainActivity" android:label="ECHO"
+            android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:enabled="true" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".IconTeal" android:targetActivity=".MainActivity" android:label="ECHO"
+            android:icon="@mipmap/ic_alt_teal" android:roundIcon="@mipmap/ic_alt_teal" android:enabled="false" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".IconTealOrbit" android:targetActivity=".MainActivity" android:label="ECHO"
+            android:icon="@mipmap/ic_alt_orbit" android:roundIcon="@mipmap/ic_alt_orbit" android:enabled="false" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".IconGold" android:targetActivity=".MainActivity" android:label="ECHO"
+            android:icon="@mipmap/ic_alt_gold" android:roundIcon="@mipmap/ic_alt_gold" android:enabled="false" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".IconSky" android:targetActivity=".MainActivity" android:label="ECHO"
+            android:icon="@mipmap/ic_alt_sky" android:roundIcon="@mipmap/ic_alt_sky" android:enabled="false" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".IconMist" android:targetActivity=".MainActivity" android:label="ECHO"
+            android:icon="@mipmap/ic_alt_mist" android:roundIcon="@mipmap/ic_alt_mist" android:enabled="false" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity android:name=".IconSettingsActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density|fontScale" />
+        <service android:name=".EchoService" android:exported="false" android:foregroundServiceType="mediaPlayback|specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Real-time ECHO alerts and background radio" />
+        </service>
+    </application>
+</manifest>

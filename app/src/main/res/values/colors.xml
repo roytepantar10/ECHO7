@@ -1,0 +1,8 @@
+<resources>
+    <color name="ic_bg">#000000</color>
+    <color name="ic_alt_teal_bg">#000000</color>
+    <color name="ic_alt_orbit_bg">#000000</color>
+    <color name="ic_alt_gold_bg">#000000</color>
+    <color name="ic_alt_sky_bg">#E6F4FB</color>
+    <color name="ic_alt_mist_bg">#ECEDEC</color>
+</resources>
