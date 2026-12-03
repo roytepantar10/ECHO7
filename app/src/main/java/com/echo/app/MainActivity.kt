@@ -90,6 +90,11 @@ class MainActivity : Activity() {
                     try { this@MainActivity.startActivity(Intent(this@MainActivity, IconSettingsActivity::class.java)) } catch (e: Exception) {}
             }
         }   // pull-to-refresh -> same guarded reload as the return refresh
+        // Backup ZIP (and any blob:/data: download): the page hands the bytes over in chunks (see BlobDownload). One-time token per download.
+        @JavascriptInterface fun dlBegin(t: String, name: String?, mime: String?, size: Long): Boolean = blobDl.begin(t, name, mime, size)
+        @JavascriptInterface fun dlChunk(t: String, b64: String): Boolean = blobDl.chunk(t, b64)
+        @JavascriptInterface fun dlEnd(t: String) = blobDl.end(t)
+        @JavascriptInterface fun dlFail(t: String, why: String?) = blobDl.fail(t, why ?: "unknown error")
     }
 
     // ================= Camera (ECHOSNAP) + Microphone (Walkie-Talkie, Radio Live Talking) for the page =================
@@ -184,6 +189,7 @@ class MainActivity : Activity() {
     // Only Android 8-9 (API 26-28) needs WRITE_EXTERNAL_STORAGE, asked at the moment of the first download.
     private class Dl(val url: String, val ua: String?, val cd: String?, val mime: String?, val referer: String?)
     private var pendingDl: Dl? = null
+    private val blobDl by lazy { BlobDownload(applicationContext) { m -> main.post { toast(m) } } }
     private val dlIds = HashSet<Long>()
     private val dlDone = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
@@ -194,7 +200,7 @@ class MainActivity : Activity() {
 
     private fun startDownload(url: String, ua: String?, cd: String?, mime: String?) {
         val scheme = try { Uri.parse(url).scheme?.lowercase() } catch (e: Exception) { null }
-        if (scheme != "http" && scheme != "https") { toast("This kind of download link is not supported."); return }
+        if (scheme != "http" && scheme != "https" && scheme != "blob" && scheme != "data") { toast("This kind of download link is not supported."); return }
         // Any APK is handled by ApkUpdater: after download its package decides ECHO update (own package) vs installing another app
         val fileName = URLUtil.guessFileName(url, cd, mime)
         if (mime?.lowercase()?.contains("vnd.android.package-archive") == true || fileName.lowercase().endsWith(".apk")) {
@@ -212,7 +218,14 @@ class MainActivity : Activity() {
     private fun cleanName(n: String): String =
         n.map { if (it.isISOControl() || "\\/:*?\"<>|".indexOf(it) >= 0) '_' else it }.joinToString("").trim().ifEmpty { "echo-download" }
 
+    /** blob:/data: URLs exist only inside the page, DownloadManager cannot fetch them: the page streams the bytes to BlobDownload. */
+    private fun startBlob(d: Dl) {
+        if (isFinishing || isDestroyed || !sameSite(web.url)) { toast("This kind of download link is not supported."); return }
+        web.evaluateJavascript(blobDl.script(d.url, cleanName(URLUtil.guessFileName(d.url, d.cd, d.mime)), d.mime), null)
+    }
+
     private fun enqueue(d: Dl) {
+        if (d.url.startsWith("blob:", true) || d.url.startsWith("data:", true)) { startBlob(d); return }
         try {
             var mime = d.mime?.substringBefore(';')?.trim()?.lowercase()
             val name = cleanName(URLUtil.guessFileName(d.url, d.cd, mime))
@@ -493,7 +506,10 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
             setSupportZoom(false); builtInZoomControls = false; displayZoomControls = false   // no pinch/double-tap zoom: it shifts fixed-position popups
         }
         w.addJavascriptInterface(Bridge(), "EchoAndroid")
-        w.setDownloadListener { url, ua, cd, mime, _ -> main.post { startDownload(url, ua, cd, mime) } }
+        w.setDownloadListener { url, ua, cd, mime, _ ->
+            // A download is not a failed page load: the 30 s page watchdog (timeoutRun) must not stop the load / reload the page under it.
+            main.post { main.removeCallbacks(timeoutRun); reloading = false; startDownload(url, ua, cd, mime) }
+        }
         if (Build.VERSION.SDK_INT >= 26) w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)  // keep the page's process alive in background
         w.webViewClient = object : WebViewClient() {
             // tg:// and t.me links must never be loaded inside the WebView (ERR_UNKNOWN_URL_SCHEME): hand them to Android. Everything else loads as before.
@@ -512,7 +528,7 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
                 if (loadFailed) return                      // this is only the error page of a failed load
                 failCount = 0; recovering = false; v.visibility = View.VISIBLE; status.visibility = View.GONE
                 if (clearHistoryOnFinish) { clearHistoryOnFinish = false; v.clearHistory() }
-                saveCookie(); v.evaluateJavascript(pullJs, null); if (EchoService.muted) applyMute()
+                saveCookie(); v.evaluateJavascript(pullJs, null); if (sameSite(url)) v.evaluateJavascript(BlobDownload.HOOK_JS, null); if (EchoService.muted) applyMute()
             }
             override fun onReceivedError(v: WebView, r: WebResourceRequest, e: WebResourceError) {
                 if (!r.isForMainFrame || v !== web) return
