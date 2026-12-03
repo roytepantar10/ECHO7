@@ -195,10 +195,10 @@ class MainActivity : Activity() {
     private fun startDownload(url: String, ua: String?, cd: String?, mime: String?) {
         val scheme = try { Uri.parse(url).scheme?.lowercase() } catch (e: Exception) { null }
         if (scheme != "http" && scheme != "https") { toast("This kind of download link is not supported."); return }
-        // ECHO APK from the ECHO site = in-app update: verified, then installed through Android's installer (see ApkUpdater)
-        val fileName = URLUtil.guessFileName(url, cd, mime).lowercase()
-        if (sameSite(url) && (mime?.lowercase()?.contains("vnd.android.package-archive") == true || fileName.endsWith(".apk"))) {
-            updater.download(url, ua, web.url); return
+        // Any APK is handled by ApkUpdater: after download its package decides ECHO update (own package) vs installing another app
+        val fileName = URLUtil.guessFileName(url, cd, mime)
+        if (mime?.lowercase()?.contains("vnd.android.package-archive") == true || fileName.lowercase().endsWith(".apk")) {
+            updater.download(url, ua, web.url?.takeIf { sameSite(url) }, fileName); return   // Referer only for the ECHO host
         }
         val d = Dl(url, ua, cd, mime, web.url?.takeIf { sameSite(url) })   // Referer only for the ECHO host
         if (Build.VERSION.SDK_INT <= 28 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {

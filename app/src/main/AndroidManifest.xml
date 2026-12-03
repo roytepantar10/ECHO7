@@ -18,7 +18,7 @@
          If Shadow Hunt only needs approximate location, delete the FINE line and set AppConfig.SHADOW_HUNT_PRECISE_LOCATION = false -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <!-- In-app ECHO update: lets ECHO hand its own downloaded, verified APK to Android's installer (user still confirms on the native Update screen) -->
+    <!-- APK install: lets ECHO hand a downloaded APK (its own update, or another app) to Android's installer; the user always confirms on Android's native screen -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
