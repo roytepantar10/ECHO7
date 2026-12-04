@@ -65,6 +65,7 @@ class MainActivity : Activity() {
     private lateinit var cancel: TextView
     private var pending: ValueCallback<Array<Uri>>? = null
     private lateinit var updater: ApkUpdater
+    private lateinit var updatePopup: UpdatePopup
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("echo", MODE_PRIVATE) }
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
@@ -83,6 +84,8 @@ class MainActivity : Activity() {
     inner class Bridge {
         @JavascriptInterface fun notify(title: String, body: String) = Notifier.show(this@MainActivity, title, body)
         @JavascriptInterface fun reload() { main.post { safeReload() } }
+        // Installed versionCode, read by the page for the one-time server migration popup (completion = this number reaching the server's target).
+        @JavascriptInterface fun getVersionCode(): Long = UpdateCheck.installedVersionCode(this@MainActivity) ?: 0L
         // Hidden gesture (pull-to-refresh held for 8 s, see pullJs): opens APP ICON SETTINGS. ECHO origin only.
         @JavascriptInterface fun openIconSettings() {
             main.post {
@@ -419,6 +422,11 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
         super.onCreate(s)
         instance = this
         updater = ApkUpdater(this); updater.register()
+        updatePopup = UpdatePopup(this, updater)
+        var webBeforeGate = View.VISIBLE
+        updatePopup.onGate = { on ->   // mandatory update gate: ECHO content is not usable behind it; the previous visibility comes back when it lifts
+            if (on) { if (web.visibility != View.INVISIBLE) webBeforeGate = web.visibility; web.visibility = View.INVISIBLE } else web.visibility = webBeforeGate
+        }
         // Permanent site: the default URL on every launch. A stale/temporary URL (and its saved cookie) is replaced.
         val staleUrl = prefs.getString("url", null) != AppConfig.SITE_URL
         prefs.edit().apply { if (staleUrl) remove("cookie"); putString("url", AppConfig.SITE_URL) }.apply()
@@ -657,18 +665,30 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
     // The page in the WebView is the only Radio player; it keeps running while the app is off screen (no native player, no handoff).
     override fun onStart() {
         super.onStart(); EchoService.visible = true; web.onResume(); web.resumeTimers(); if (EchoService.muted) applyMute(); EchoService.instance?.refresh()
+        updatePopup.onStart()
+        checkForEchoUpdate()   // every cold launch and every return from background
         val away = if (leftAt > 0) android.os.SystemClock.elapsedRealtime() - leftAt else 0L
         val skip = skipReturnReload
         leftAt = 0; skipReturnReload = false
         if (away >= RETURN_RELOAD_MS && !skip) safeReload()   // background for 25+ minutes -> return: exactly one full reload (shorter = no reload)
     }
+    private fun checkForEchoUpdate() {
+        UpdateCheck.run(this) { result -> updatePopup.onResult(result) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        checkForEchoUpdate()   // singleTask launcher/deep-link opens reuse this Activity
+    }
+
     override fun onStop() {
-        super.onStop(); saveCookie(); EchoService.visible = false; backArmedAt = 0L
+        super.onStop(); updatePopup.onStop(); saveCookie(); EchoService.visible = false; backArmedAt = 0L
         if (leftAt == 0L) leftAt = android.os.SystemClock.elapsedRealtime()
         web.keepAlive = true   // the page is the only Radio player: it must keep running (never paused) while ECHO is off screen
         EchoService.instance?.refresh()
     }
-    override fun onDestroy() { if (instance === this) { instance = null; EchoService.muted = false; EchoService.instance?.refresh() }; try { unregisterReceiver(dlDone) } catch (e: Exception) {}; updater.unregister(); pendingWebPerms.forEach { try { it.deny() } catch (e: Exception) {} }; pendingWebPerms.clear(); pendingGeo.forEach { try { it.cb.invoke(it.origin, false, false) } catch (e: Exception) {} }; pendingGeo.clear(); main.removeCallbacks(resetBack); exitToast?.cancel(); root.removeView(web); web.destroy(); super.onDestroy() }
+    override fun onDestroy() { if (instance === this) { instance = null; EchoService.muted = false; EchoService.instance?.refresh() }; try { unregisterReceiver(dlDone) } catch (e: Exception) {}; updatePopup.dismiss(); updater.unregister(); pendingWebPerms.forEach { try { it.deny() } catch (e: Exception) {} }; pendingWebPerms.clear(); pendingGeo.forEach { try { it.cb.invoke(it.origin, false, false) } catch (e: Exception) {} }; pendingGeo.clear(); main.removeCallbacks(resetBack); exitToast?.cancel(); root.removeView(web); web.destroy(); super.onDestroy() }
 
     override fun onActivityResult(r: Int, c: Int, d: Intent?) {
         if (r == ApkUpdater.REQ_UNKNOWN_SOURCES) { updater.onSettingsReturn(); return }
@@ -745,6 +765,7 @@ document.addEventListener('touchstart',function(e){
     }
 
     override fun onBackPressed() {
+        if (updatePopup.isBlocking) return   // mandatory update gate: Back does nothing
         if (setup.visibility == View.VISIBLE) {
             if (!setupFailMode && prefs.getString("url", null) != null) setup.visibility = View.GONE else super.onBackPressed()
             return

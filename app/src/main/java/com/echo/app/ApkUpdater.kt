@@ -14,6 +14,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.webkit.CookieManager
 import android.widget.Toast
@@ -42,6 +44,19 @@ class ApkUpdater(private val act: Activity) {
     private val externalSessions = HashMap<Int, ExternalApk>()   // PackageInstaller session id -> external APK it installs
     private var registered = false
 
+    // ---- Update popup (Phase 2): progress-reporting download of ECHO's own update, then the SAME verify() + install() path below ----
+    interface UpdateListener {
+        fun onProgress(done: Long, total: Long)   // total <= 0: size unknown
+        fun onWaiting(reason: String)             // DownloadManager paused (no network / retrying)
+        fun onVerifying()                         // download finished, checking size + SHA-256 + signature
+        fun onFailed(message: String)             // user-facing reason; the popup offers Try again
+        fun onHandoff()                           // Android's installer (or the "allow installs" screen) now owns the flow
+    }
+    private var updateListener: UpdateListener? = null
+    private var updateDlId = -1L
+    private var updateSeq = 0                     // bumps on every start/cancel: stale pollers and verifiers drop their result
+    private val ui = Handler(Looper.getMainLooper())
+
     // System broadcast (download finished): must be exported to be delivered.
     private val dlReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
@@ -68,6 +83,7 @@ class ApkUpdater(private val act: Activity) {
     fun unregister() {
         if (!registered) return
         registered = false
+        cancelUpdate()
         try { act.unregisterReceiver(dlReceiver) } catch (e: Exception) {}
         try { act.unregisterReceiver(resultReceiver) } catch (e: Exception) {}
     }
@@ -123,6 +139,112 @@ class ApkUpdater(private val act: Activity) {
                 route(file)
             }
         } catch (e: Exception) { fail("The downloaded APK could not be checked. Please download it again.", "APK download") }
+    }
+
+    // ---------------- 1a. Update-popup download (ECHO's own APK, from the server's update info) ----------------
+    /** Downloads [info]'s APK with DownloadManager into the app-private Downloads dir (never into the WebView / site storage), reports progress to [l],
+     *  checks size + SHA-256, then runs the normal ECHO update flow (verify() package/version/signature, then PackageInstaller). All [l] calls arrive on the main thread. */
+    /** Set by UpdatePopup: called (main thread) when Android's installer reports cancel/failure for ECHO's own update, so a mandatory gate can offer the update again. */
+    var onInstallFailed: ((String) -> Unit)? = null
+    private var expectedCode = -1L   // versionCode the server promised for the file being verified
+
+    fun downloadUpdate(info: UpdateCheck.Info, l: UpdateListener) {
+        cancelUpdate()
+        updateListener = l
+        val seq = ++updateSeq
+        val dir = act.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        if (dir == null) { failUpdate("Storage is not available, so the update cannot be downloaded."); return }
+        val file = File(dir, FILE_NAME)
+        Thread {
+            // An earlier, complete and verified download of this exact build (e.g. install was cancelled) is reused instead of downloaded again.
+            val reuse = try { info.sha256 != null && file.isFile && file.length() > 0 && (info.sizeBytes <= 0 || file.length() == info.sizeBytes) && sha256File(file) == info.sha256 } catch (e: Exception) { false }
+            ui.post { if (seq == updateSeq) { if (reuse) finishUpdateDownload(file, info, seq) else startUpdateDownload(file, info, seq) } }
+        }.apply { isDaemon = true; name = "echo-update-reuse"; start() }
+    }
+
+    /** Stops the popup's download (user pressed Cancel, or the activity is going away). Safe to call at any time. */
+    fun cancelUpdate() {
+        updateSeq++
+        updateListener = null
+        val id = updateDlId; updateDlId = -1L
+        if (id >= 0) try { act.getSystemService(DownloadManager::class.java).remove(id) } catch (e: Exception) {}
+    }
+
+    private fun failUpdate(msg: String) {
+        val l = updateListener; updateListener = null
+        if (l != null) l.onFailed(msg) else fail(msg)
+    }
+
+    private fun handoffUpdate() { val l = updateListener; updateListener = null; l?.onHandoff() }
+
+    private fun startUpdateDownload(file: File, info: UpdateCheck.Info, seq: Int) {
+        try {
+            file.delete()   // never reuse a stale / partial file
+            val req = DownloadManager.Request(Uri.parse(info.downloadUrl))
+            CookieManager.getInstance().getCookie(info.downloadUrl)?.let { req.addRequestHeader("Cookie", it) }
+            req.setMimeType("application/vnd.android.package-archive")
+            req.setTitle("ECHO ${info.versionName}"); req.setDescription("ECHO update")
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)   // shown while downloading only
+            req.setAllowedOverMetered(true); req.setAllowedOverRoaming(true)
+            req.setDestinationInExternalFilesDir(act, Environment.DIRECTORY_DOWNLOADS, FILE_NAME)   // app-private: no storage permission needed
+            updateDlId = act.getSystemService(DownloadManager::class.java).enqueue(req)
+            pollUpdate(file, info, seq)
+        } catch (e: Exception) { failUpdate("The update download could not start. Please try again.") }
+    }
+
+    private fun pollUpdate(file: File, info: UpdateCheck.Info, seq: Int) {
+        ui.postDelayed({
+            if (seq != updateSeq) return@postDelayed
+            var again = true
+            try {
+                act.getSystemService(DownloadManager::class.java).query(DownloadManager.Query().setFilterById(updateDlId))?.use { c ->
+                    if (!c.moveToFirst()) { again = false; failUpdate("The download was removed. Please try again."); return@use }
+                    val status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                    val reason = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
+                    val done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                    val total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+                    when (status) {
+                        DownloadManager.STATUS_SUCCESSFUL -> { again = false; updateDlId = -1L; finishUpdateDownload(file, info, seq) }
+                        DownloadManager.STATUS_FAILED -> { again = false; updateDlId = -1L; failUpdate(downloadFailText(reason)) }
+                        DownloadManager.STATUS_PAUSED -> updateListener?.onWaiting("Waiting for a connection…")
+                        else -> updateListener?.onProgress(done, if (total > 0) total else info.sizeBytes)
+                    }
+                }
+            } catch (e: Exception) { again = false; failUpdate("The download could not be checked. Please try again.") }
+            if (again && seq == updateSeq) pollUpdate(file, info, seq)
+        }, 400)
+    }
+
+    private fun downloadFailText(reason: Int): String = when (reason) {
+        DownloadManager.ERROR_INSUFFICIENT_SPACE -> "Not enough storage space. Free some space and try again."
+        DownloadManager.ERROR_DEVICE_NOT_FOUND, DownloadManager.ERROR_FILE_ERROR -> "Storage is not available. Please try again."
+        DownloadManager.ERROR_HTTP_DATA_ERROR, DownloadManager.ERROR_CANNOT_RESUME, DownloadManager.ERROR_TOO_MANY_REDIRECTS -> "Connection problem. Check your internet and try again."
+        in 400..599 -> "The server could not provide the update (error $reason). Please try again later."
+        else -> "The download failed (code $reason). Check your connection and try again."
+    }
+
+    private fun finishUpdateDownload(file: File, info: UpdateCheck.Info, seq: Int) {
+        updateListener?.onVerifying()
+        Thread {
+            val bad: String? = try {
+                when {
+                    !file.isFile || file.length() == 0L -> "The downloaded update is incomplete. Please try again."
+                    info.sizeBytes > 0 && file.length() != info.sizeBytes -> "The downloaded update is incomplete. Please try again."
+                    info.sha256 != null && sha256File(file) != info.sha256 -> "The downloaded update did not match the server's checksum, so it was discarded. Please try again."
+                    else -> null
+                }
+            } catch (e: Exception) { "The downloaded update could not be checked. Please try again." }
+            ui.post {
+                if (seq != updateSeq) return@post
+                if (bad != null) { file.delete(); failUpdate(bad) } else { expectedCode = info.versionCode; begin(file) }   // begin(): package + newer version + same signature, then Android's installer
+            }
+        }.apply { isDaemon = true; name = "echo-update-verify"; start() }
+    }
+
+    private fun sha256File(f: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        f.inputStream().use { ins -> val buf = ByteArray(64 * 1024); while (true) { val n = ins.read(buf); if (n < 0) break; md.update(buf, 0, n) } }
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     // ---------------- 1b. Decide the flow from the APK's own package name ----------------
@@ -240,6 +362,7 @@ class ApkUpdater(private val act: Activity) {
         if (arch.packageName != act.packageName) return "This file is not an ECHO update (package ${arch.packageName}). Nothing was changed."
         val inst = try { pm.getPackageInfo(act.packageName, flags) } catch (e: Exception) { return "The installed ECHO could not be checked. Nothing was changed." }
         val newCode = versionCodeOf(arch); val oldCode = versionCodeOf(inst)
+        if (expectedCode > 0 && newCode != expectedCode) return "The downloaded update is not the version the server announced (expected $expectedCode, file has $newCode). It was discarded. Please try again."
         if (newCode <= oldCode) return "You already have this version or a newer one (installed ${inst.versionName}, downloaded ${arch.versionName}). Nothing was changed."
         val a = signerSet(arch)
         val b = signerSet(inst)
@@ -253,9 +376,10 @@ class ApkUpdater(private val act: Activity) {
     // ---------------- 3. Install (native Update screen) ----------------
     private fun begin(file: File) {
         val err = verify(file)
-        if (err != null) { file.delete(); fail(err); return }
+        if (err != null) { file.delete(); failUpdate(err); return }   // popup (if it started this) shows it with Try again; otherwise the usual dialog
         if (!act.packageManager.canRequestPackageInstalls()) {
             pendingFile = file
+            handoffUpdate()   // popup closes; the "allow installs" dialog below takes over
             AlertDialog.Builder(act).setTitle("ECHO update")
                 .setMessage("To install the update, allow ECHO to install apps: turn on \"Allow from this source\", then come back.")
                 .setPositiveButton("Open settings") { _, _ ->
@@ -292,13 +416,16 @@ class ApkUpdater(private val act: Activity) {
                     if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_UPDATE_CURRENT)
                 s.commit(pi.intentSender)
             }
-        } catch (e: Exception) { fail("The update could not be started (${e.javaClass.simpleName}). Nothing was changed.") }
+            handoffUpdate()   // Android's own Update screen follows; the popup is done
+        } catch (e: Exception) { failUpdate("The update could not be started (${e.javaClass.simpleName}). Nothing was changed.") }
     }
 
     private fun onInstallStatus(i: Intent) {
         externalSessions[i.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)]?.let { onExternalStatus(i, i.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1), it); return }   // external app flow
         val status = i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         val detail = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+        if (status != PackageInstaller.STATUS_PENDING_USER_ACTION && status != PackageInstaller.STATUS_SUCCESS) UpdatePopup.clearCooldown(act)   // cancelled / failed install: offer the update again next launch
+        if (status != PackageInstaller.STATUS_PENDING_USER_ACTION && status != PackageInstaller.STATUS_SUCCESS) onInstallFailed?.invoke(if (status == PackageInstaller.STATUS_FAILURE_ABORTED) "Installation was cancelled. The update is still required." else "The installation did not complete. The update is still required.")
         when (status) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 @Suppress("DEPRECATION")
