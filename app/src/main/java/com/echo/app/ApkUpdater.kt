@@ -17,10 +17,13 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.WebSettings
 import android.widget.Toast
 import java.io.File
 import java.security.MessageDigest
+import java.util.zip.ZipFile
 
 /**
  * In-app ECHO update: download the APK from the ECHO site, check it is a real, newer, same-package, same-signature ECHO build,
@@ -35,11 +38,15 @@ class ApkUpdater(private val act: Activity) {
         const val REQ_UNKNOWN_SOURCES = 7
         private const val ACTION_RESULT = "com.echo.app.APK_INSTALL_RESULT"
         private const val FILE_NAME = "ECHO-update.apk"
+        private const val TAG = "EchoApk"
+        private const val STALE_APK_MS = 7L * 24 * 3600 * 1000   // old downloaded APKs and half-written .part files are removed at start
     }
 
     private val dlIds = HashSet<Long>()
     private var pendingFile: File? = null
     private var pendingExternal: ExternalApk? = null   // set only while waiting for "Install unknown apps" for an external APK
+    /** Thrown by [reserveApkFile]; the message is already user-facing. */
+    class ApkRefused(message: String) : Exception(message)
     private class ExternalApk(val file: File, val pkg: String, val label: String, val version: String?)
     private val externalSessions = HashMap<Int, ExternalApk>()   // PackageInstaller session id -> external APK it installs
     private var registered = false
@@ -53,7 +60,8 @@ class ApkUpdater(private val act: Activity) {
         fun onHandoff()                           // Android's installer (or the "allow installs" screen) now owns the flow
     }
     private var updateListener: UpdateListener? = null
-    private var updateDlId = -1L
+    @Volatile private var updateDlId = -1L
+    @Volatile private var apkDlId = -1L       // DownloadManager id of the in-flight http(s) APK download (THE LAB / any non-update APK)
     private var updateSeq = 0                     // bumps on every start/cancel: stale pollers and verifiers drop their result
     private val ui = Handler(Looper.getMainLooper())
 
@@ -72,6 +80,7 @@ class ApkUpdater(private val act: Activity) {
     fun register() {
         if (registered) return
         registered = true
+        cleanStaleApks()
         val f1 = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
         val f2 = IntentFilter(ACTION_RESULT)
         if (Build.VERSION.SDK_INT >= 33) {
@@ -102,43 +111,157 @@ class ApkUpdater(private val act: Activity) {
     }
 
     // ---------------- 1. Download ----------------
+    private fun apkDir(): File? {
+        val d = act.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)   // app-private: no storage permission needed on any supported Android
+        if (d == null) { Log.e(TAG, "getExternalFilesDir(DOWNLOADS) returned null (storage unmounted?)"); return null }
+        if (!d.isDirectory && !d.mkdirs()) { Log.e(TAG, "cannot create APK directory ${d.path}"); return null }
+        if (!d.canWrite()) { Log.e(TAG, "APK directory not writable: ${d.path}"); return null }
+        return d
+    }
+
+    private fun dmActive(id: Long): Boolean {
+        if (id < 0) return false
+        return try {
+            act.getSystemService(DownloadManager::class.java)?.query(DownloadManager.Query().setFilterById(id))?.use { c ->
+                c.moveToFirst() && c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)).let {
+                    it == DownloadManager.STATUS_PENDING || it == DownloadManager.STATUS_RUNNING || it == DownloadManager.STATUS_PAUSED
+                }
+            } ?: false
+        } catch (e: Exception) { Log.w(TAG, "could not query download $id", e); false }
+    }
+
+    /** True while an APK (or ECHO update) download is really running; a finished / cancelled / removed one no longer blocks a new request. */
+    private fun apkBusy() = dmActive(apkDlId) || dmActive(updateDlId)
+
+    /** Removes half-written (.part) files and APKs older than a week from the private download dir. Runs once per activity start, off the main thread. */
+    private fun cleanStaleApks() {
+        Thread {
+            try {
+                val dir = act.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return@Thread
+                val now = System.currentTimeMillis()
+                dir.listFiles()?.forEach { f ->
+                    val old = now - f.lastModified() > STALE_APK_MS
+                    if (f.isFile && (f.name.endsWith(".part") || (f.name.endsWith(".apk") && old)) && !f.delete()) Log.w(TAG, "could not delete stale file ${f.name}")
+                }
+            } catch (e: Exception) { Log.w(TAG, "stale APK cleanup failed", e) }
+        }.apply { isDaemon = true; name = "echo-apk-clean"; start() }
+    }
+
+    /**
+     * Entry for every APK link. Only http/https reach DownloadManager: its Request throws for any other scheme, which is what used to show
+     * "APK download could not start" for blob:/data: APKs. Those two schemes are transferred out of the page by BlobDownload (see [reserveApkFile] / [onApkReady]).
+     */
     fun download(url: String, ua: String?, referer: String?, fileName: String? = null) {
+        val u = url.trim()
+        val scheme = try { Uri.parse(u).scheme?.lowercase() } catch (e: Exception) { Log.e(TAG, "unparsable APK link", e); null }
+        when (scheme) {
+            "http", "https" -> downloadHttp(u, ua, referer, fileName)
+            "blob", "data" -> { Log.e(TAG, "download() received a $scheme: link; it must be transferred from the page"); fail("This APK link only exists inside the page and cannot be downloaded directly. Please try again from the page.", "APK download") }
+            else -> { Log.e(TAG, "unsupported APK link scheme: $scheme"); fail("This kind of APK link is not supported (${scheme ?: "invalid link"}).", "APK download") }
+        }
+    }
+
+    private fun downloadHttp(url: String, ua: String?, referer: String?, fileName: String?) {
+        val uri = try { Uri.parse(url) } catch (e: Exception) { Log.e(TAG, "invalid APK url", e); fail("The APK link is not valid.", "APK download"); return }
+        if (uri.host.isNullOrBlank()) { Log.e(TAG, "APK url has no host"); fail("The APK link is not valid.", "APK download"); return }
+        val dm = act.getSystemService(DownloadManager::class.java)
+        if (dm == null) { Log.e(TAG, "DownloadManager service is not available"); fail("Android's download service is not available on this phone (it may be disabled in Settings > Apps).", "APK download"); return }
+        if (apkBusy()) { toast("An APK download is already in progress. Please wait for it to finish."); return }
+        val dir = apkDir() ?: run { fail("Storage is not available, so the APK cannot be downloaded.", "APK download"); return }
+        val name = safeName(fileName ?: FILE_NAME)
+        val old = File(dir, name)
+        if (old.exists() && !old.delete()) { Log.e(TAG, "cannot delete stale ${old.name}"); fail("An older copy of the APK could not be removed. Please try again.", "APK download"); return }   // never reuse a stale / partial file
         try {
-            val dir = act.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: run { fail("Storage is not available, so the APK cannot be downloaded.", "APK download"); return }
-            val name = safeName(fileName ?: FILE_NAME)
-            File(dir, name).delete()   // never reuse a stale / partial file
-            val req = DownloadManager.Request(Uri.parse(url))
-            CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
-            ua?.takeIf { it.isNotBlank() }?.let { req.addRequestHeader("User-Agent", it) }
-            referer?.let { req.addRequestHeader("Referer", it) }
-            req.setMimeType("application/vnd.android.package-archive")
+            val req = DownloadManager.Request(uri)
+            try { CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) } } catch (e: Exception) { Log.w(TAG, "cookies not attached", e) }   // login session of THAT url's host
+            val agent = ua?.takeIf { it.isNotBlank() } ?: try { WebSettings.getDefaultUserAgent(act) } catch (e: Exception) { null }
+            agent?.let { req.addRequestHeader("User-Agent", it) }
+            referer?.takeIf { it.isNotBlank() }?.let { req.addRequestHeader("Referer", it) }
+            req.setMimeType("application/vnd.android.package-archive")   // redirects (incl. http -> https) are followed by DownloadManager itself
             req.setTitle(name); req.setDescription("ECHO")
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             req.setDestinationInExternalFilesDir(act, Environment.DIRECTORY_DOWNLOADS, name)   // app-private: no storage permission needed
-            dlIds.add(act.getSystemService(DownloadManager::class.java).enqueue(req))
+            val id = dm.enqueue(req)
+            if (id < 0) { Log.e(TAG, "DownloadManager.enqueue returned $id"); fail("Android's download service refused to start the download. Please try again.", "APK download"); return }
+            apkDlId = id; dlIds.add(id)
             toast("Downloading $name…")
-        } catch (e: Exception) { fail("The APK download could not start. Please try again.", "APK download") }
+        } catch (e: IllegalArgumentException) {
+            Log.e(TAG, "enqueue rejected the APK request", e); fail("The APK link is not valid or not supported (${e.message ?: "bad request"}).", "APK download")
+        } catch (e: SecurityException) {
+            Log.e(TAG, "enqueue blocked by security exception", e); fail("Android blocked the download (${e.message ?: "permission denied"}).", "APK download")
+        } catch (e: Exception) {
+            Log.e(TAG, "enqueue failed", e); fail("The APK download could not start (${e.javaClass.simpleName}${e.message?.let { ": $it" } ?: ""}).", "APK download")
+        }
+    }
+
+    // ---- blob:/data: APKs: the page streams the bytes into a private file (BlobDownload), then the SAME check + routing runs on it ----
+    /** Called on the WebView bridge thread when a page-side APK transfer starts. Returns the final app-private file (stale copies and parts already removed). */
+    @Throws(ApkRefused::class)
+    fun reserveApkFile(name: String, size: Long): File {
+        val dir = apkDir() ?: throw ApkRefused("Storage is not available, so the APK cannot be downloaded.")
+        if (apkBusy()) throw ApkRefused("An APK download is already in progress. Please wait for it to finish.")
+        if (size > 0 && dir.usableSpace in 0 until size) throw ApkRefused("Not enough storage space for this APK. Free some space and try again.")
+        val f = File(dir, safeName(name))
+        val part = File(dir, f.name + ".part")
+        if ((f.exists() && !f.delete()) || (part.exists() && !part.delete())) { Log.e(TAG, "cannot delete stale ${f.name}"); throw ApkRefused("An older copy of the APK could not be removed. Please try again.") }
+        return f
+    }
+
+    /** A complete blob:/data: APK is on disk (any thread): continue on the main thread with the normal check + package routing. */
+    fun onApkReady(file: File) { ui.post { route(file) } }
+
+    private fun apkDownloadFailed(reason: Int): String = when (reason) {
+        DownloadManager.ERROR_INSUFFICIENT_SPACE -> "Not enough storage space. Free some space and try again."
+        DownloadManager.ERROR_DEVICE_NOT_FOUND, DownloadManager.ERROR_FILE_ERROR -> "Storage is not available. Please try again."
+        DownloadManager.ERROR_FILE_ALREADY_EXISTS -> "An older copy of the file is in the way. Please try again."
+        DownloadManager.ERROR_HTTP_DATA_ERROR, DownloadManager.ERROR_CANNOT_RESUME, DownloadManager.ERROR_TOO_MANY_REDIRECTS, DownloadManager.ERROR_UNHANDLED_HTTP_CODE -> "Connection problem. Check your internet and try again."
+        401, 403 -> "The server refused the download (error $reason). Please log in again."
+        404 -> "The APK was not found on the server (error 404)."
+        in 400..599 -> "The server could not provide the APK (error $reason)."
+        else -> "The APK download failed (code $reason). Check your connection and try again."
     }
 
     private fun onDownloaded(id: Long) {
+        if (id == apkDlId) apkDlId = -1L
+        val dm = act.getSystemService(DownloadManager::class.java)
+        if (dm == null) { Log.e(TAG, "DownloadManager unavailable in onDownloaded"); fail("Android's download service is not available, so the download could not be checked.", "APK download"); return }
         try {
-            act.getSystemService(DownloadManager::class.java).query(DownloadManager.Query().setFilterById(id))?.use { c ->
-                if (!c.moveToFirst()) { fail("The APK download was not found. Please try again.", "APK download"); return }
+            dm.query(DownloadManager.Query().setFilterById(id))?.use { c ->
+                if (!c.moveToFirst()) { Log.e(TAG, "download $id not found"); fail("The APK download was not found. Please try again.", "APK download"); return }
                 val status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
                 if (status != DownloadManager.STATUS_SUCCESSFUL) {
                     val reason = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
-                    fail("The APK download failed (${if (reason in 400..599) "server error $reason" else "code $reason"}). Check your connection and try again.", "APK download")
+                    Log.e(TAG, "APK download failed: status=$status reason=$reason")
+                    try { dm.remove(id) } catch (e: Exception) { Log.w(TAG, "could not remove failed download", e) }   // also clears any partial file
+                    fail(apkDownloadFailed(reason), "APK download")
                     return
                 }
-                val path = Uri.parse(c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI))).path
+                val path = c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI))?.let { Uri.parse(it).path }
                 val file = if (path != null) File(path) else null
                 val total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
                 if (file == null || !file.exists() || file.length() == 0L || (total > 0 && file.length() != total)) {
+                    Log.e(TAG, "downloaded APK incomplete: exists=${file?.exists()} len=${file?.length()} expected=$total")
                     file?.delete(); fail("The downloaded APK is incomplete. Please download it again.", "APK download"); return
                 }
                 route(file)
             }
-        } catch (e: Exception) { fail("The downloaded APK could not be checked. Please download it again.", "APK download") }
+        } catch (e: Exception) {
+            Log.e(TAG, "onDownloaded failed", e)
+            fail("The downloaded APK could not be checked (${e.javaClass.simpleName}). Please download it again.", "APK download")
+        }
+    }
+
+    /** Integrity check before anything is offered for install: a real, complete ZIP/APK container with a manifest. null = fine. */
+    private fun apkProblem(file: File): String? {
+        if (!file.isFile || file.length() == 0L) return "The downloaded APK is empty or missing. Please download it again."
+        try {
+            file.inputStream().use { ins ->
+                val h = ByteArray(2)
+                if (ins.read(h) < 2 || h[0] != 0x50.toByte() || h[1] != 0x4B.toByte()) return "The downloaded file is not an APK (wrong file type). Please download it again."
+            }
+            ZipFile(file).use { z -> if (z.getEntry("AndroidManifest.xml") == null) return "The downloaded file is not an APK (no app manifest inside). Please download it again." }
+        } catch (e: Exception) { Log.e(TAG, "APK integrity check failed", e); return "The downloaded APK is incomplete or corrupted. Please download it again." }
+        return null
     }
 
     // ---------------- 1a. Update-popup download (ECHO's own APK, from the server's update info) ----------------
@@ -250,11 +373,13 @@ class ApkUpdater(private val act: Activity) {
     // ---------------- 1b. Decide the flow from the APK's own package name ----------------
     @Suppress("DEPRECATION")
     private fun route(file: File) {
+        apkProblem(file)?.let { Log.e(TAG, "rejected APK: $it"); file.delete(); fail(it, "APK download"); return }
         val pm = act.packageManager
         val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
-        val arch = try { pm.getPackageArchiveInfo(file.path, flags) ?: pm.getPackageArchiveInfo(file.path, 0) } catch (e: Exception) { null }
-        if (arch == null) { file.delete(); fail("The downloaded file is not a valid APK (incomplete or corrupted). Please download it again.", "APK download"); return }
-        if (arch.packageName == act.packageName) { begin(file); return }   // ECHO's own APK -> ECHO update flow
+        val arch = try { pm.getPackageArchiveInfo(file.path, flags) ?: pm.getPackageArchiveInfo(file.path, 0) } catch (e: Exception) { Log.e(TAG, "getPackageArchiveInfo failed", e); null }
+        if (arch == null || arch.packageName.isNullOrBlank()) { file.delete(); fail("The downloaded file is not a valid APK (incomplete or corrupted). Please download it again.", "APK download"); return }
+        Log.i(TAG, "APK checked: package=${arch.packageName} version=${arch.versionName}")
+        if (arch.packageName == act.packageName) { expectedCode = -1L; begin(file); return }   // ECHO's own APK -> ECHO update flow (no server-announced code for a manual download)
         val label = try {
             arch.applicationInfo?.let { ai -> ai.sourceDir = file.path; ai.publicSourceDir = file.path; pm.getApplicationLabel(ai).toString() }
         } catch (e: Exception) { null }

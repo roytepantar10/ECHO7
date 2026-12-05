@@ -192,7 +192,7 @@ class MainActivity : Activity() {
     // Only Android 8-9 (API 26-28) needs WRITE_EXTERNAL_STORAGE, asked at the moment of the first download.
     private class Dl(val url: String, val ua: String?, val cd: String?, val mime: String?, val referer: String?)
     private var pendingDl: Dl? = null
-    private val blobDl by lazy { BlobDownload(applicationContext) { m -> main.post { toast(m) } } }
+    private val blobDl by lazy { BlobDownload(applicationContext, say = { m -> main.post { toast(m) } }, apkTarget = { n, s -> updater.reserveApkFile(n, s) }, onApk = { f -> updater.onApkReady(f) }) }
     private val dlIds = HashSet<Long>()
     private val dlDone = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
@@ -207,7 +207,9 @@ class MainActivity : Activity() {
         // Any APK is handled by ApkUpdater: after download its package decides ECHO update (own package) vs installing another app
         val fileName = URLUtil.guessFileName(url, cd, mime)
         if (mime?.lowercase()?.contains("vnd.android.package-archive") == true || fileName.lowercase().endsWith(".apk")) {
-            updater.download(url, ua, web.url?.takeIf { sameSite(url) }, fileName); return   // Referer only for the ECHO host
+            // blob:/data: bytes exist only inside the page (DownloadManager cannot fetch them): the page streams them into a private APK file instead
+            if (scheme == "blob" || scheme == "data") { startBlob(Dl(url, ua, cd, mime ?: "application/vnd.android.package-archive", null)); return }
+            updater.download(url, ua, web.url?.takeIf { sameSite(url) }, fileName); return   // http/https: Referer only for the ECHO host
         }
         val d = Dl(url, ua, cd, mime, web.url?.takeIf { sameSite(url) })   // Referer only for the ECHO host
         if (Build.VERSION.SDK_INT <= 28 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
@@ -223,7 +225,7 @@ class MainActivity : Activity() {
 
     /** blob:/data: URLs exist only inside the page, DownloadManager cannot fetch them: the page streams the bytes to BlobDownload. */
     private fun startBlob(d: Dl) {
-        if (isFinishing || isDestroyed || !sameSite(web.url)) { toast("This kind of download link is not supported."); return }
+        if (isFinishing || isDestroyed || !sameSite(web.url)) { android.util.Log.w("EchoApk", "blob/data download refused: page is not the ECHO site"); toast("This download can only be started from an ECHO page."); return }
         web.evaluateJavascript(blobDl.script(d.url, cleanName(URLUtil.guessFileName(d.url, d.cd, d.mime)), d.mime), null)
     }
 

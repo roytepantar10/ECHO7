@@ -13,11 +13,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import android.util.Base64
 import android.webkit.MimeTypeMap
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -27,12 +29,20 @@ import java.util.concurrent.atomic.AtomicInteger
  * Saves downloads that DownloadManager cannot fetch (blob: and data: URLs, e.g. the ECHO backup ZIP built in the page).
  * The page itself hands the bytes over in chunks (a blob exists only inside the page), they are streamed into the public
  * Downloads folder and the result is verified (byte count, ZIP signature). Progress and result are shown as a notification + toast.
+ * An APK (by file name or MIME type) is NOT saved to Downloads: its bytes go into a private temp file (<name>.apk.part), which is renamed and handed to
+ * [onApk] only when every byte has arrived and the signature check passed; ApkUpdater then runs its normal APK check and package routing.
  * Chunk calls arrive on the WebView's JavaBridge thread, never the UI thread; each download is guarded by a one-time token.
  */
-class BlobDownload(private val ctx: Context, private val say: (String) -> Unit) {
+class BlobDownload(
+    private val ctx: Context,
+    private val say: (String) -> Unit,
+    private val apkTarget: ((name: String, size: Long) -> File)? = null,   // reserves the final private file for an APK (throws ApkUpdater.ApkRefused with a user-facing message)
+    private val onApk: ((File) -> Unit)? = null                            // a complete APK file is ready
+) {
     private class Pending(val name: String, val mime: String?)
-    private class Sess(val id: Int, val name: String, val total: Long, val out: OutputStream, val uri: Uri?, val file: File?) {
+    private class Sess(val id: Int, val name: String, val total: Long, val out: OutputStream, val uri: Uri?, val file: File?, val apkFinal: File? = null) {
         var written = 0L; var lastPct = -1; var checked = false
+        @Volatile var touched = System.currentTimeMillis()
     }
     private val pending = ConcurrentHashMap<String, Pending>()
     private val sessions = ConcurrentHashMap<String, Sess>()
@@ -41,6 +51,7 @@ class BlobDownload(private val ctx: Context, private val say: (String) -> Unit) 
 
     companion object {
         private const val CHANNEL = "downloads"
+        private const val TAG = "EchoApk"
         // Runs inside the page: gets the Blob (captured at createObjectURL time, so a revoked URL still works; else fetch), then sends it in 768 KB chunks.
         private val JS = """function(u,t){var w=window,B=w.EchoAndroid;if(!B||!B.dlBegin)return;
 function fail(m){try{B.dlFail(t,String(m))}catch(e){}}
@@ -98,6 +109,22 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
             if (mime.isEmpty()) mime = "application/octet-stream"
             if (!name.contains('.')) MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.let { name += ".$it" }
             val id = ids.incrementAndGet()
+            val isApk = apkTarget != null && (mime.contains("vnd.android.package-archive") || name.lowercase().endsWith(".apk"))
+            if (isApk) {   // private temp file, never the public Downloads folder; no storage permission involved
+                val now = System.currentTimeMillis()
+                for ((k, v) in sessions.entries.toList()) if (v.apkFinal != null) {
+                    if (now - v.touched > 60_000) { sessions.remove(k); discard(v); Log.w(TAG, "dropped stalled APK transfer ${v.name}") }
+                    else throw ApkUpdater.ApkRefused("Another APK download is already in progress.")
+                }
+                if (!name.lowercase().endsWith(".apk")) name += ".apk"
+                val fin = apkTarget!!(name, size)
+                val part = File(fin.path + ".part")
+                val a = Sess(id, fin.name, size, FileOutputStream(part), null, part, fin)
+                sessions[t] = a
+                say("Downloading ${a.name}")
+                progress(a, true)
+                return true
+            }
             val s: Sess
             if (Build.VERSION.SDK_INT >= 29) {
                 val cv = ContentValues().apply {
@@ -118,25 +145,28 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
             say("Downloading ${s.name}")
             progress(s, true)
             return true
+        } catch (e: ApkUpdater.ApkRefused) {
+            Log.w(TAG, "APK transfer refused: ${e.message}"); say(e.message ?: "The APK download could not start."); return false
         } catch (e: Exception) {
-            say("Download could not start."); return false
+            Log.e(TAG, "blob download could not start", e); say("Download could not start (${e.javaClass.simpleName})."); return false
         }
     }
 
     fun chunk(t: String, b64: String): Boolean {
         val s = sessions[t] ?: return false
         try {
+            s.touched = System.currentTimeMillis()
             val bytes = Base64.decode(b64, Base64.DEFAULT)
             if (!s.checked) {
                 s.checked = true
-                val zip = s.name.lowercase().endsWith(".zip")
-                if (zip && !(bytes.size >= 2 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte())) { fail(t, "the file is not a valid ZIP"); return false }
+                val zip = s.apkFinal != null || s.name.lowercase().endsWith(".zip")   // an APK is a ZIP container too
+                if (zip && !(bytes.size >= 2 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte())) { fail(t, if (s.apkFinal != null) "the file is not a valid APK" else "the file is not a valid ZIP"); return false }
             }
             if (s.written + bytes.size > s.total) { fail(t, "file size mismatch"); return false }
             s.out.write(bytes); s.written += bytes.size
             progress(s, false)
             return true
-        } catch (e: Exception) { fail(t, "could not write the file"); return false }
+        } catch (e: Exception) { Log.e(TAG, "chunk write failed", e); fail(t, "could not write the file"); return false }
     }
 
     fun end(t: String) {
@@ -144,6 +174,13 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
         try {
             s.out.flush(); s.out.close()
             if (s.written != s.total) { discard(s); failed(s, "incomplete file"); return }
+            if (s.apkFinal != null && s.file != null) {   // APK: complete -> final private file -> ApkUpdater (check + package routing)
+                if (s.apkFinal.exists() && !s.apkFinal.delete()) throw IOException("cannot replace ${s.apkFinal.name}")
+                if (!s.file.renameTo(s.apkFinal)) throw IOException("cannot move the APK into place")
+                try { nm.cancel(s.id) } catch (e: Exception) { Log.w(TAG, "notification cancel failed", e) }
+                onApk?.invoke(s.apkFinal)
+                return
+            }
             var shown = s.name
             if (s.uri != null) {
                 ctx.contentResolver.update(s.uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
@@ -156,7 +193,7 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
             }
             try { nm.notify(s.id, notif("Download complete", shown, null, true)) } catch (e: Exception) {}
             say("Saved to Downloads: $shown")
-        } catch (e: Exception) { discard(s); failed(s, "could not finish saving") }
+        } catch (e: Exception) { Log.e(TAG, "could not finish saving", e); discard(s); failed(s, "could not finish saving") }
     }
 
     fun fail(t: String, why: String) {
