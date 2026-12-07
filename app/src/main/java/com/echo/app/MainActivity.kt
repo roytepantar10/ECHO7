@@ -192,8 +192,32 @@ class MainActivity : Activity() {
     // Only Android 8-9 (API 26-28) needs WRITE_EXTERNAL_STORAGE, asked at the moment of the first download.
     private class Dl(val url: String, val ua: String?, val cd: String?, val mime: String?, val referer: String?)
     private var pendingDl: Dl? = null
-    private val blobDl by lazy { BlobDownload(applicationContext, say = { m -> main.post { toast(m) } }, apkTarget = { n, s -> updater.reserveApkFile(n, s) }, onApk = { f -> updater.onApkReady(f) }) }
+    private lateinit var dlOverlay: DownloadOverlay   // in-app progress cards, created in onCreate before any page (and so any download) exists
+    private val blobDl by lazy { BlobDownload(applicationContext, say = { m -> main.post { toast(m) } }, apkTarget = { n, s -> updater.reserveApkFile(n, s) }, onApk = { f -> updater.onApkReady(f) }, ui = dlOverlay) }
     private val dlIds = HashSet<Long>()
+    /** Feeds the progress cards of DownloadManager downloads (main thread, every 400 ms while any is running); also reports their final state. */
+    private val dlPoll = object : Runnable {
+        override fun run() {
+            if (dlIds.isEmpty()) return
+            val finished = ArrayList<Long>(); val seen = HashSet<Long>()
+            try {
+                getSystemService(DownloadManager::class.java).query(DownloadManager.Query().setFilterById(*dlIds.toLongArray()))?.use { c ->
+                    val iId = c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID); val iSt = c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)
+                    val iDone = c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR); val iTot = c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                    while (c.moveToNext()) {
+                        val id = c.getLong(iId); seen.add(id)
+                        when (val st = c.getInt(iSt)) {
+                            DownloadManager.STATUS_SUCCESSFUL, DownloadManager.STATUS_FAILED -> finished.add(id)
+                            else -> dlOverlay.progress("d$id", c.getLong(iDone), c.getLong(iTot), if (st == DownloadManager.STATUS_PAUSED || st == DownloadManager.STATUS_PENDING) "Waiting for connection" else null)
+                        }
+                    }
+                }
+            } catch (e: Exception) {}
+            finished.forEach { if (dlIds.remove(it)) reportDownload(it) }
+            dlIds.toList().filter { it !in seen }.forEach { dlIds.remove(it); dlOverlay.dismiss("d$it") }   // removed from the system Downloads list
+            if (dlIds.isNotEmpty() && !isFinishing && !isDestroyed) main.postDelayed(this, 400)
+        }
+    }
     private val dlDone = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
             val id = i?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
@@ -246,8 +270,10 @@ class MainActivity : Activity() {
             req.setDescription("ECHO")
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
-            dlIds.add(getSystemService(DownloadManager::class.java).enqueue(req))
-            toast("Downloading $name")
+            val id = getSystemService(DownloadManager::class.java).enqueue(req)
+            dlIds.add(id)
+            dlOverlay.start("d$id", name, -1L)
+            main.removeCallbacks(dlPoll); main.post(dlPoll)
         } catch (e: Exception) { toast("Download could not start.") }
     }
 
@@ -265,10 +291,11 @@ class MainActivity : Activity() {
     private fun reportDownload(id: Long) {
         try {
             getSystemService(DownloadManager::class.java).query(DownloadManager.Query().setFilterById(id))?.use { c ->
-                if (!c.moveToFirst()) return
+                if (!c.moveToFirst()) { dlOverlay.dismiss("d$id"); return }
                 val title = c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE)) ?: "file"
-                if (c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) == DownloadManager.STATUS_SUCCESSFUL) toast("Saved to Downloads: $title")
-                else toast("Download failed: $title (${reasonText(c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)))})")
+                if (c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) == DownloadManager.STATUS_SUCCESSFUL)
+                    dlOverlay.success("d$id", title, "Saved to Downloads", c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)))
+                else dlOverlay.failure("d$id", title, reasonText(c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))))
             }
         } catch (e: Exception) {}
     }
@@ -492,6 +519,7 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
         root.addView(web)
         root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         root.addView(setup, FrameLayout.LayoutParams(-1, -1))
+        dlOverlay = DownloadOverlay(this, root); updater.overlay = dlOverlay   // added last: drawn above the WebView and the connect screen
         setContentView(root, ViewGroup.LayoutParams(-1, -1))
 
         val u = prefs.getString("url", null)
@@ -532,6 +560,9 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
             override fun onPageStarted(v: WebView, url: String, f: android.graphics.Bitmap?) {
                 loadFailed = false; main.removeCallbacks(timeoutRun)
                 if (sameSite(url)) main.postDelayed(timeoutRun, 30000)   // slow load: give up after 30s and go through the retry path
+            }
+            override fun onPageCommitVisible(v: WebView, url: String) {   // a real navigation / reload replaced the page: blob transfers it was feeding can never finish
+                if (v === web && ::dlOverlay.isInitialized) blobDl.abortAll("page reloaded")
             }
             override fun onPageFinished(v: WebView, url: String) {
                 main.removeCallbacks(timeoutRun); reloading = false
@@ -622,6 +653,7 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
     private fun rebuildWeb() {
         val old = web
         val keep = old.keepAlive
+        if (::dlOverlay.isInitialized) blobDl.abortAll("page restarted")
         root.removeView(old); old.destroy()
         web = newWeb(); web.keepAlive = keep
         root.addView(web, 0)
@@ -690,7 +722,7 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
         web.keepAlive = true   // the page is the only Radio player: it must keep running (never paused) while ECHO is off screen
         EchoService.instance?.refresh()
     }
-    override fun onDestroy() { if (instance === this) { instance = null; EchoService.muted = false; EchoService.instance?.refresh() }; try { unregisterReceiver(dlDone) } catch (e: Exception) {}; updatePopup.dismiss(); updater.unregister(); pendingWebPerms.forEach { try { it.deny() } catch (e: Exception) {} }; pendingWebPerms.clear(); pendingGeo.forEach { try { it.cb.invoke(it.origin, false, false) } catch (e: Exception) {} }; pendingGeo.clear(); main.removeCallbacks(resetBack); exitToast?.cancel(); root.removeView(web); web.destroy(); super.onDestroy() }
+    override fun onDestroy() { if (instance === this) { instance = null; EchoService.muted = false; EchoService.instance?.refresh() }; try { unregisterReceiver(dlDone) } catch (e: Exception) {}; main.removeCallbacks(dlPoll); if (::dlOverlay.isInitialized) blobDl.abortAll("app closed"); updatePopup.dismiss(); updater.unregister(); pendingWebPerms.forEach { try { it.deny() } catch (e: Exception) {} }; pendingWebPerms.clear(); pendingGeo.forEach { try { it.cb.invoke(it.origin, false, false) } catch (e: Exception) {} }; pendingGeo.clear(); main.removeCallbacks(resetBack); exitToast?.cancel(); root.removeView(web); web.destroy(); super.onDestroy() }
 
     override fun onActivityResult(r: Int, c: Int, d: Intent?) {
         if (r == ApkUpdater.REQ_UNKNOWN_SOURCES) { updater.onSettingsReturn(); return }

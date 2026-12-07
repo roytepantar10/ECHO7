@@ -37,7 +37,8 @@ class BlobDownload(
     private val ctx: Context,
     private val say: (String) -> Unit,
     private val apkTarget: ((name: String, size: Long) -> File)? = null,   // reserves the final private file for an APK (throws ApkUpdater.ApkRefused with a user-facing message)
-    private val onApk: ((File) -> Unit)? = null                            // a complete APK file is ready
+    private val onApk: ((File) -> Unit)? = null,                           // a complete APK file is ready
+    private val ui: DownloadOverlay? = null                                 // in-app progress cards (null = toasts only)
 ) {
     private class Pending(val name: String, val mime: String?)
     private class Sess(val id: Int, val name: String, val total: Long, val out: OutputStream, val uri: Uri?, val file: File?, val apkFinal: File? = null) {
@@ -48,6 +49,7 @@ class BlobDownload(
     private val sessions = ConcurrentHashMap<String, Sess>()
     private val ids = AtomicInteger(9000)
     private val nm: NotificationManager get() = ctx.getSystemService(NotificationManager::class.java)
+    private fun key(s: Sess) = "b${s.id}"
 
     companion object {
         private const val CHANNEL = "downloads"
@@ -121,8 +123,8 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
                 val part = File(fin.path + ".part")
                 val a = Sess(id, fin.name, size, FileOutputStream(part), null, part, fin)
                 sessions[t] = a
-                say("Downloading ${a.name}")
-                progress(a, true)
+                if (ui == null) say("Downloading ${a.name}")
+                progress(a, true); ui?.start(key(a), a.name, a.total)
                 return true
             }
             val s: Sess
@@ -142,8 +144,8 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
                 s = Sess(id, f.name, size, FileOutputStream(f), null, f)
             }
             sessions[t] = s
-            say("Downloading ${s.name}")
-            progress(s, true)
+            if (ui == null) say("Downloading ${s.name}")
+            progress(s, true); ui?.start(key(s), s.name, s.total)
             return true
         } catch (e: ApkUpdater.ApkRefused) {
             Log.w(TAG, "APK transfer refused: ${e.message}"); say(e.message ?: "The APK download could not start."); return false
@@ -164,9 +166,13 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
             }
             if (s.written + bytes.size > s.total) { fail(t, "file size mismatch"); return false }
             s.out.write(bytes); s.written += bytes.size
-            progress(s, false)
+            progress(s, false); ui?.progress(key(s), s.written, s.total)
             return true
-        } catch (e: Exception) { Log.e(TAG, "chunk write failed", e); fail(t, "could not write the file"); return false }
+        } catch (e: Exception) {
+            Log.e(TAG, "chunk write failed", e)
+            val full = e is IOException && (e.message ?: "").let { it.contains("ENOSPC") || it.contains("No space", true) }
+            fail(t, if (full) "not enough storage space" else "could not write the file"); return false
+        }
     }
 
     fun end(t: String) {
@@ -178,6 +184,7 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
                 if (s.apkFinal.exists() && !s.apkFinal.delete()) throw IOException("cannot replace ${s.apkFinal.name}")
                 if (!s.file.renameTo(s.apkFinal)) throw IOException("cannot move the APK into place")
                 try { nm.cancel(s.id) } catch (e: Exception) { Log.w(TAG, "notification cancel failed", e) }
+                ui?.success(key(s), s.name, "Ready to install", s.total)
                 onApk?.invoke(s.apkFinal)
                 return
             }
@@ -192,7 +199,7 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
                 MediaScannerConnection.scanFile(ctx, arrayOf(s.file.path), null, null)
             }
             try { nm.notify(s.id, notif("Download complete", shown, null, true)) } catch (e: Exception) {}
-            say("Saved to Downloads: $shown")
+            if (ui != null) ui.success(key(s), shown, "Saved to Downloads", s.total) else say("Saved to Downloads: $shown")
         } catch (e: Exception) { Log.e(TAG, "could not finish saving", e); discard(s); failed(s, "could not finish saving") }
     }
 
@@ -209,7 +216,13 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
 
     private fun failed(s: Sess, why: String) {
         try { nm.notify(s.id, notif("Download failed", s.name, null, true)) } catch (e: Exception) {}
-        say("Download failed: ${s.name} ($why)")
+        if (ui != null) ui.failure(key(s), s.name, why) else say("Download failed: ${s.name} ($why)")
+    }
+
+    /** The page that was feeding the transfers is gone (reload / renderer crash / app closed): stop them and remove their half-written files. */
+    fun abortAll(why: String) {
+        pending.clear()
+        for ((k, v) in sessions.entries.toList()) if (sessions.remove(k) != null) { discard(v); failed(v, why) }
     }
 
     private fun progress(s: Sess, force: Boolean) {

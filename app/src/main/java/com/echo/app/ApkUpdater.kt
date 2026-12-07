@@ -64,6 +64,8 @@ class ApkUpdater(private val act: Activity) {
     @Volatile private var apkDlId = -1L       // DownloadManager id of the in-flight http(s) APK download (THE LAB / any non-update APK)
     private var updateSeq = 0                     // bumps on every start/cancel: stale pollers and verifiers drop their result
     private val ui = Handler(Looper.getMainLooper())
+    /** In-app progress card for http(s) APK downloads (set by MainActivity). Display only: the download / check / install flow does not depend on it. */
+    @Volatile var overlay: DownloadOverlay? = null
 
     // System broadcast (download finished): must be exported to be delivered.
     private val dlReceiver = object : BroadcastReceiver() {
@@ -184,7 +186,7 @@ class ApkUpdater(private val act: Activity) {
             val id = dm.enqueue(req)
             if (id < 0) { Log.e(TAG, "DownloadManager.enqueue returned $id"); fail("Android's download service refused to start the download. Please try again.", "APK download"); return }
             apkDlId = id; dlIds.add(id)
-            toast("Downloading $name…")
+            if (overlay != null) trackApk(id, name) else toast("Downloading $name…")
         } catch (e: IllegalArgumentException) {
             Log.e(TAG, "enqueue rejected the APK request", e); fail("The APK link is not valid or not supported (${e.message ?: "bad request"}).", "APK download")
         } catch (e: SecurityException) {
@@ -209,6 +211,38 @@ class ApkUpdater(private val act: Activity) {
 
     /** A complete blob:/data: APK is on disk (any thread): continue on the main thread with the normal check + package routing. */
     fun onApkReady(file: File) { ui.post { route(file) } }
+
+    /** Feeds the progress card from DownloadManager (main thread, 400 ms). Stops itself at the first final state. */
+    private fun trackApk(id: Long, name: String) {
+        val ov = overlay ?: return
+        val key = "a$id"
+        ov.start(key, name, -1L)
+        val poll = object : Runnable {
+            override fun run() {
+                var again = true
+                try {
+                    val cur = act.getSystemService(DownloadManager::class.java)?.query(DownloadManager.Query().setFilterById(id))
+                    if (cur == null) again = false
+                    else cur.use { c ->
+                        if (!c.moveToFirst()) { again = false; ov.dismiss(key) }
+                        else {
+                            val st = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                            val done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                            val total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+                            when (st) {
+                                DownloadManager.STATUS_SUCCESSFUL -> { again = false; ov.success(key, name, "Download complete", total) }
+                                DownloadManager.STATUS_FAILED -> { again = false; ov.failure(key, name, apkDownloadFailed(c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)))) }
+                                DownloadManager.STATUS_PAUSED, DownloadManager.STATUS_PENDING -> ov.progress(key, done, total, "Waiting for connection")
+                                else -> ov.progress(key, done, total)
+                            }
+                        }
+                    }
+                } catch (e: Exception) { again = false }
+                if (again && !act.isFinishing && !act.isDestroyed) ui.postDelayed(this, 400)
+            }
+        }
+        ui.post(poll)
+    }
 
     private fun apkDownloadFailed(reason: Int): String = when (reason) {
         DownloadManager.ERROR_INSUFFICIENT_SPACE -> "Not enough storage space. Free some space and try again."
