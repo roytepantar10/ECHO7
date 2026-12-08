@@ -290,6 +290,19 @@ class MainActivity : Activity() {
         } catch (e: Exception) { toast("Download could not start.") }
     }
 
+    /** Cancel on one progress card: stops only that download. Keys: "b<id>" blob/data (BlobDownload), "d<id>" page download, "a<id>" APK (ApkUpdater). */
+    private fun cancelDownload(key: String) {
+        val id = key.substring(1).toLongOrNull() ?: return
+        when (key.firstOrNull()) {
+            'b' -> blobDl.cancel(key)
+            'd' -> {
+                dlIds.remove(id)   // before the system call, so a late "finished" report is not shown for a cancelled download
+                try { getSystemService(DownloadManager::class.java).remove(id) } catch (e: Exception) { android.util.Log.w("EchoDl", "could not cancel download $id", e) }
+            }
+            'a' -> updater.cancelApkDownload(id)
+        }
+    }
+
     private fun reasonText(code: Int): String = when (code) {
         401, 403 -> "access denied, please log in again"
         404 -> "file not found"
@@ -662,7 +675,7 @@ fetch(location.origin+'/healthz',{cache:'no-store',credentials:'same-origin',sig
         root.addView(web)
         root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         root.addView(setup, FrameLayout.LayoutParams(-1, -1))
-        dlOverlay = DownloadOverlay(this, root); updater.overlay = dlOverlay   // added last: drawn above the WebView and the connect screen
+        dlOverlay = DownloadOverlay(this, root) { key -> cancelDownload(key) }; updater.overlay = dlOverlay   // added last: drawn above the WebView and the connect screen
         setContentView(root, ViewGroup.LayoutParams(-1, -1))
 
         val u = prefs.getString("url", null)

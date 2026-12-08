@@ -209,6 +209,13 @@ class ApkUpdater(private val act: Activity) {
         return f
     }
 
+    /** The user cancelled the progress card of an http(s) APK download (main thread). Stops only that DownloadManager job; the system removes its partial file. */
+    fun cancelApkDownload(id: Long) {
+        dlIds.remove(id)
+        if (apkDlId == id) apkDlId = -1L
+        try { act.getSystemService(DownloadManager::class.java)?.remove(id) } catch (e: Exception) { Log.w(TAG, "could not cancel APK download $id", e) }
+    }
+
     /** A complete blob:/data: APK is on disk (any thread): continue on the main thread with the normal check + package routing. */
     fun onApkReady(file: File) { ui.post { route(file) } }
 

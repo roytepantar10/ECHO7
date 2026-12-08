@@ -44,6 +44,7 @@ class BlobDownload(
     private class Sess(val id: Int, val name: String, val total: Long, val out: OutputStream, val uri: Uri?, val file: File?, val apkFinal: File? = null) {
         var written = 0L; var lastPct = -1; var checked = false
         @Volatile var touched = System.currentTimeMillis()
+        @Volatile var cancelled = false   // set by the user's Cancel: the page's next chunk call is refused, so the page stops sending
     }
     private val pending = ConcurrentHashMap<String, Pending>()
     private val sessions = ConcurrentHashMap<String, Sess>()
@@ -156,6 +157,7 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
 
     fun chunk(t: String, b64: String): Boolean {
         val s = sessions[t] ?: return false
+        if (s.cancelled) return false
         try {
             s.touched = System.currentTimeMillis()
             val bytes = Base64.decode(b64, Base64.DEFAULT)
@@ -169,6 +171,7 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
             progress(s, false); ui?.progress(key(s), s.written, s.total)
             return true
         } catch (e: Exception) {
+            if (s.cancelled) return false   // the write lost a race with the user's Cancel: expected, not an error
             Log.e(TAG, "chunk write failed", e)
             val full = e is IOException && (e.message ?: "").let { it.contains("ENOSPC") || it.contains("No space", true) }
             fail(t, if (full) "not enough storage space" else "could not write the file"); return false
@@ -207,6 +210,20 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
         if (pending.remove(t) != null) { say("Download failed: $why"); return }
         val s = sessions.remove(t) ?: return
         discard(s); failed(s, why)
+    }
+
+    /**
+     * The user pressed Cancel on the card [cardKey] ("b<id>"): stops only that transfer and removes its partial file. No failure notice.
+     * Safe from any thread; a key that is no longer running (already finished or failed) does nothing.
+     */
+    fun cancel(cardKey: String) {
+        val entry = sessions.entries.firstOrNull { key(it.value) == cardKey } ?: return
+        if (!sessions.remove(entry.key, entry.value)) return
+        val s = entry.value
+        s.cancelled = true
+        discard(s)
+        try { nm.cancel(s.id) } catch (e: Exception) { Log.w(TAG, "notification cancel failed", e) }
+        Log.i(TAG, "transfer cancelled by the user: ${s.name}")
     }
 
     private fun discard(s: Sess) {
