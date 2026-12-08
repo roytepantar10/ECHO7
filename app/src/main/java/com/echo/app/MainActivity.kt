@@ -49,7 +49,7 @@ class BgWebView(c: Context) : WebView(c) {
 
 class MainActivity : Activity() {
     companion object {
-        const val RETURN_RELOAD_MS = 25L * 60L * 1000L   // background time before a return forces ONE full page refresh
+        const val RECOVERY_MIN_AWAY_MS = 60L * 1000L     // shorter background trips need no health check; NEVER triggers a reload
         @Volatile var instance: MainActivity? = null     // lets the notification Pause reach the live WebView (null = no WebView, command is dropped)
     }
     private var lastPauseAt = 0L
@@ -84,6 +84,19 @@ class MainActivity : Activity() {
     inner class Bridge {
         @JavascriptInterface fun notify(title: String, body: String) = Notifier.show(this@MainActivity, title, body)
         @JavascriptInterface fun reload() { main.post { safeReload() } }
+        // Result of the on-return health probe (see probeJs / smartRecover). ECHO origin only; stale probes are ignored by token.
+        @JavascriptInterface fun probeResult(token: Int, status: Int) { main.post { if (::web.isInitialized && sameSite(web.url)) onProbeResult(token, status) } }
+        // Radio state pushed by the page's own Radio box (see radioJs). This is the ONLY source of the notification / MediaSession play state.
+        @JavascriptInterface fun radioState(state: String?, active: Boolean, track: String?) {
+            main.post {
+                if (isFinishing || isDestroyed || !::web.isInitialized || !sameSite(web.url)) return@post   // ECHO origin only
+                val st = if (state == "playing" || state == "buffering") state else "paused"
+                val t = track?.trim()?.takeIf { it.isNotEmpty() && it != "null" }?.take(120)
+                if (EchoService.radioState == st && EchoService.radioActive == active && EchoService.radioTrack == t) return@post
+                EchoService.radioState = st; EchoService.radioActive = active; EchoService.radioTrack = t
+                EchoService.instance?.refresh()
+            }
+        }
         // Installed versionCode, read by the page for the one-time server migration popup (completion = this number reaching the server's target).
         @JavascriptInterface fun getVersionCode(): Long = UpdateCheck.installedVersionCode(this@MainActivity) ?: 0L
         // Hidden gesture (pull-to-refresh held for 8 s, see pullJs): opens APP ICON SETTINGS. ECHO origin only.
@@ -355,6 +368,54 @@ class MainActivity : Activity() {
         EchoService.instance?.let { it.refresh() }
     }
 
+    /** Notification / lock screen / media panel Play-Pause -> the existing page Radio player (its own Play/Pause button). No native player, no reload.
+     *  The command is idempotent in the page (Play only if not listening, Pause only if listening); the real resulting state comes back through Bridge.radioState. Main thread. */
+    private var lastRadioCmd = ""
+    private var lastRadioCmdAt = 0L
+    fun radioCommand(cmd: String) {
+        if (isFinishing || isDestroyed || !::web.isInitialized) return     // WebView unavailable: drop safely
+        if (cmd != "play" && cmd != "pause") return
+        if (!sameSite(web.url)) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (cmd == lastRadioCmd && now - lastRadioCmdAt < 500) return        // duplicate delivery of the same command
+        lastRadioCmd = cmd; lastRadioCmdAt = now
+        try { web.evaluateJavascript("(function(){try{return window.__echoRadioCmd?window.__echoRadioCmd('$cmd'):'nohook'}catch(e){return 'err'}})()", null) } catch (e: Exception) {}
+    }
+
+    /** Asks the page to report its Radio state right now (app return); a missing hook is simply skipped. */
+    private fun pushRadioState() {
+        if (!::web.isInitialized) return
+        try { web.evaluateJavascript("(function(){try{window.__echoRadioPush&&window.__echoRadioPush()}catch(e){}})()", null) } catch (e: Exception) {}
+    }
+
+    /** Page-side hook. It only READS the existing Radio box (section.radio in #radio-dock: radioInfo / radioSub / radioToggle, i.e. the same Play/Pause button the user presses)
+     *  and reports changes through EchoAndroid.radioState. Event driven (radioSub fires on every state change) plus a 3 s identity/consistency check, so it can never stay out of sync. */
+    private val radioJs = """(function(){try{var w=window;
+if(w.__echoMc)return 'already'; w.__echoMc=1;
+var box=null,unsub=null,last='',lastAt=0;
+function find(){return document.querySelector('#radio-dock > .radio')}
+function report(force){try{
+var b=w.EchoAndroid; if(!b||typeof b.radioState!=='function')return;
+var i=(box&&box.isConnected&&box.radioInfo)?box.radioInfo():null;
+var active=!!(i&&(i.canPlay||i.listening));
+var ps=(i&&i.listening)?(i.pstate==='playing'?'playing':(i.pstate==='buffering'?'buffering':'paused')):'paused';
+var tr=(i&&i.st&&i.st.current_track)?String(i.st.current_track):'';
+var k=ps+'|'+active+'|'+tr,now=Date.now();
+if(!force&&k===last&&now-lastAt<15000)return;
+last=k;lastAt=now;b.radioState(ps,active,tr)}catch(e){}}
+function bind(){var b=find(); if(b===box)return;
+if(unsub){try{unsub()}catch(e){} unsub=null}
+box=b; if(box&&box.radioSub){try{unsub=box.radioSub(function(){report(false)})}catch(e){}}
+report(true)}
+w.__echoRadioPush=function(){bind();report(true)};
+w.__echoRadioCmd=function(c){bind();
+var i=(box&&box.radioInfo)?box.radioInfo():null; if(!i)return 'norad';
+if(c==='play'){if(!i.listening&&i.canPlay){box.radioToggle();return 'play'} return 'noop'}
+if(c==='pause'){if(i.listening){box.radioToggle();return 'pause'} return 'noop'}
+return 'bad'};
+setInterval(function(){bind();report(false)},3000);
+bind(); return 'ok'}catch(e){return 'err'}})()"""
+
     /** Pushes the current mute state into the page. Uses element.muted / YouTube mute, so the user's own volume is never changed
      *  and unmuting restores exactly the previous volume. Re-applied on page load, app return and (while muted) every 1.5 s so new tracks stay muted. */
     private fun applyMute() {
@@ -382,6 +443,46 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
     private var retryTarget: String? = null
     private val retryRun = Runnable { loadConfigured(retryTarget) }
     private val timeoutRun = Runnable { loadFailed = true; web.stopLoading(); onMainFrameFailed(null) }
+
+    // ================= Notification taps =================
+    // A tapped alert carries a site-relative route (NotifRoute). It waits here until an ECHO page is loaded, then is applied inside the existing WebView.
+    private var pendingRoute: String? = null
+    private var pageReady = false        // an ECHO page finished loading in the current WebView
+    private var lastNotifNid = 0L
+    private var lastNotifAt = 0L
+    private fun siteBase(): String? = try { Uri.parse(prefs.getString("url", null)).let { if (it.scheme == null || it.authority == null) null else "${it.scheme}://${it.authority}" } } catch (e: Exception) { null }
+
+    /** Reads a notification tap out of an Intent exactly once. Returns the validated route, or null (not a tap, replayed, or not an ECHO destination). */
+    private fun takeNotifRoute(i: Intent?): String? {
+        if (i == null || i.action != NotifRoute.ACTION_OPEN) return null
+        val route = NotifRoute.safe(i.getStringExtra(NotifRoute.EXTRA_ROUTE)); val nid = i.getLongExtra(NotifRoute.EXTRA_NID, 0L)
+        i.removeExtra(NotifRoute.EXTRA_ROUTE); i.action = null                                   // consumed: a recreated Activity never sees it again
+        if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null             // reopened from Recents: not a new tap
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (nid != 0L && nid == lastNotifNid && now - lastNotifAt < 2000) return null            // the same tap delivered twice
+        lastNotifNid = nid; lastNotifAt = now
+        return route
+    }
+
+    /** Opens the queued destination as soon as it is safe: in-page for hash routes (no reload), a normal same-site load only when the route is another page. */
+    private fun applyPendingRoute() {
+        val route = pendingRoute ?: return
+        if (!::web.isInitialized || !pageReady || setup.visibility == View.VISIBLE || recovering || loadFailed) return   // stays queued until ECHO is really on screen
+        val base = siteBase() ?: return
+        val cur = try { Uri.parse(web.url) } catch (e: Exception) { null }
+        if (cur == null || !sameSite(web.url)) return
+        pendingRoute = null
+        if (route.startsWith("#")) {
+            val onApp = cur.path.isNullOrEmpty() || cur.path == "/" || cur.path == "/index.html"
+            if (!onApp) { loadConfigured(NotifRoute.url(base, route)); return }                  // e.g. on the Walkie page: go back to the app at that route
+            if ("#" + (cur.encodedFragment ?: "") == route) return                               // already there
+            try { web.evaluateJavascript("(function(){try{location.hash=" + org.json.JSONObject.quote(route) + "}catch(e){}})()", null) } catch (e: Exception) {}
+        } else {
+            val q = cur.encodedQuery?.let { "?$it" } ?: ""
+            if ((cur.path ?: "") + q == route) return
+            loadConfigured(NotifRoute.url(base, route))
+        }
+    }
 
     private fun hostOf(u: String?): String? = try { Uri.parse(u).host } catch (e: Exception) { null }
     private fun sameSite(u: String?): Boolean { val h = hostOf(u); return h != null && h == hostOf(prefs.getString("url", null)) }
@@ -431,11 +532,53 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
         } catch (e: Exception) {}
     }
 
-    // ---- ONE guarded full-page reload, shared by pull-to-refresh and background -> return ----
+    // ---- ONE guarded full-page reload: pull-to-refresh, the page's own EchoAndroid.reload(), and the smart-recovery last resort ----
     private var reloading = false
     private var reloadAt = 0L
-    private var leftAt = 0L              // set in onStop, consumed once in onStart: one reload per background -> return cycle
-    private var skipReturnReload = false // set while a system picker (file chooser) is open: coming back from it is not a "return"
+    private var leftAt = 0L              // set in onStop, consumed once in onStart: decides only whether a lightweight health probe runs (never a reload)
+
+    // ---- Smart recovery on return from background. A healthy WebView is left completely alone (Radio keeps its state). ----
+    private var probeToken = 0
+    private var probeTries = 0
+    private var probeWasDown = false     // an earlier probe of this return failed: tell the page its network is back once it answers
+    private val probeTimeoutRun = Runnable { onProbeResult(probeToken, -2) }
+    private val probeRetryRun = Runnable { smartRecover(true) }
+    // Same-origin no-store GET of the server's own tiny /healthz (unauthenticated, one SELECT 1) with an 8 s abort; reports the HTTP status (or -1 = network error / timeout) through the bridge. No DOM, cookie or player is touched.
+    private val probeJs = """function(t){try{var c=new AbortController(),k=setTimeout(function(){c.abort()},8000);
+fetch(location.origin+'/healthz',{cache:'no-store',credentials:'same-origin',signal:c.signal})
+.then(function(r){clearTimeout(k);EchoAndroid.probeResult(t,r.status)},function(){clearTimeout(k);EchoAndroid.probeResult(t,-1)})}catch(e){try{EchoAndroid.probeResult(t,-1)}catch(x){}}}"""
+
+    private fun smartRecover(isRetry: Boolean = false) {
+        if (!::web.isInitialized || setup.visibility == View.VISIBLE || recovering || reloading || !sameSite(web.url)) return
+        if (!isRetry) { probeTries = 0; probeWasDown = false }
+        main.removeCallbacks(probeRetryRun); main.removeCallbacks(probeTimeoutRun)
+        val t = ++probeToken
+        // JS must answer within 15 s (covers the 8 s fetch abort); silence = hung page, handled in onProbeResult as status -2.
+        main.postDelayed(probeTimeoutRun, 15000)
+        try { web.evaluateJavascript("($probeJs)($t)", null) } catch (e: Exception) { onProbeResult(t, -2) }
+    }
+
+    private fun onProbeResult(token: Int, status: Int) {
+        if (token != probeToken || isFinishing || isDestroyed || !::web.isInitialized) return   // superseded / stale
+        main.removeCallbacks(probeTimeoutRun)
+        if (status in 200..499 && status != 408 && status != 429) {
+            // Server reachable. Session expiry is left to the page's own api() 401 handling (it drops to the login view); nothing is reloaded.
+            if (probeWasDown) {
+                probeWasDown = false
+                // Network came back after we saw it down: fire the standard event the page's own reconnect logic (SSE, polling) listens to.
+                try { web.evaluateJavascript("(function(){try{window.dispatchEvent(new Event('online'))}catch(e){}})()", null) } catch (e: Exception) {}
+            }
+            return
+        }
+        if (status == -2) {
+            // The page's JS did not answer at all: genuinely hung. Last resort = the existing guarded reload.
+            if (++probeTries >= 2) { probeTries = 0; safeReload() } else main.postDelayed(probeRetryRun, 3000)
+            return
+        }
+        // Recoverable: network error / timeout / gateway 5xx. Retry the probe with backoff; never reload for this.
+        probeWasDown = true
+        if (++probeTries <= 4) main.postDelayed(probeRetryRun, 2000L * probeTries)
+    }
 
     private fun safeReload() {
         val now = android.os.SystemClock.elapsedRealtime()
@@ -528,7 +671,9 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
             setup.visibility = View.GONE
             // restored state = no reload after the system recreated the Activity, but only if it still belongs to the configured site (never an obsolete URL)
             val list = if (s != null) web.restoreState(s) else null
-            if (list == null || !sameSite(list.currentItem?.url)) { clearHistoryOnFinish = true; loadConfigured(u) }
+            // Cold launch from a notification: the first load goes straight to its destination (same site only). A restored Activity never replays an old tap.
+            val tapped = takeNotifRoute(intent); pendingRoute = if (s == null) tapped else null
+            if (list == null || !sameSite(list.currentItem?.url)) { clearHistoryOnFinish = true; loadConfigured(pendingRoute?.let { r -> siteBase()?.let { NotifRoute.url(it, r) } } ?: u) }
         }
     }
 
@@ -559,6 +704,8 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
             }
             override fun onPageStarted(v: WebView, url: String, f: android.graphics.Bitmap?) {
                 loadFailed = false; main.removeCallbacks(timeoutRun)
+                if (v === web) pageReady = false
+                if (v === web && EchoService.radioActive) { EchoService.radioActive = false; EchoService.radioState = "paused"; EchoService.instance?.refresh() }   // new page = old player gone; the new page reports again
                 if (sameSite(url)) main.postDelayed(timeoutRun, 30000)   // slow load: give up after 30s and go through the retry path
             }
             override fun onPageCommitVisible(v: WebView, url: String) {   // a real navigation / reload replaced the page: blob transfers it was feeding can never finish
@@ -569,7 +716,8 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
                 if (loadFailed) return                      // this is only the error page of a failed load
                 failCount = 0; recovering = false; v.visibility = View.VISIBLE; status.visibility = View.GONE
                 if (clearHistoryOnFinish) { clearHistoryOnFinish = false; v.clearHistory() }
-                saveCookie(); v.evaluateJavascript(pullJs, null); if (sameSite(url)) v.evaluateJavascript(BlobDownload.HOOK_JS, null); if (EchoService.muted) applyMute()
+                if (v === web) { pageReady = sameSite(url); applyPendingRoute() }   // a queued notification destination opens now
+                saveCookie(); v.evaluateJavascript(pullJs, null); if (sameSite(url)) v.evaluateJavascript(BlobDownload.HOOK_JS, null); if (EchoService.muted) applyMute(); if (sameSite(url)) v.evaluateJavascript(radioJs, null)
             }
             override fun onReceivedError(v: WebView, r: WebResourceRequest, e: WebResourceError) {
                 if (!r.isForMainFrame || v !== web) return
@@ -597,9 +745,8 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
             override fun onGeolocationPermissionsHidePrompt() { main.post { pendingGeo.clear() } }
             override fun onShowFileChooser(v: WebView, cb: ValueCallback<Array<Uri>>, p: FileChooserParams): Boolean {
                 pending?.onReceiveValue(null); pending = cb
-                skipReturnReload = true
                 try { startActivityForResult(p.createIntent(), 1) }
-                catch (e: Exception) { pending?.onReceiveValue(null); pending = null; skipReturnReload = false }   // no file picker available: cancel cleanly instead of crashing
+                catch (e: Exception) { pending?.onReceiveValue(null); pending = null }   // no file picker available: cancel cleanly instead of crashing
                 return true
             }
         }
@@ -655,7 +802,7 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
         val keep = old.keepAlive
         if (::dlOverlay.isInitialized) blobDl.abortAll("page restarted")
         root.removeView(old); old.destroy()
-        web = newWeb(); web.keepAlive = keep
+        web = newWeb(); web.keepAlive = keep; pageReady = false
         root.addView(web, 0)
         val u = prefs.getString("url", null)
         if (u != null && setup.visibility != View.VISIBLE) {
@@ -698,13 +845,13 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
 
     // The page in the WebView is the only Radio player; it keeps running while the app is off screen (no native player, no handoff).
     override fun onStart() {
-        super.onStart(); EchoService.visible = true; web.onResume(); web.resumeTimers(); if (EchoService.muted) applyMute(); EchoService.instance?.refresh()
+        super.onStart(); EchoService.visible = true; web.onResume(); web.resumeTimers(); if (EchoService.muted) applyMute(); pushRadioState(); EchoService.instance?.refresh()
         updatePopup.onStart()
+        applyPendingRoute()   // a notification destination that had to wait (page was recovering) opens once ECHO is back on screen
         checkForEchoUpdate()   // every cold launch and every return from background
         val away = if (leftAt > 0) android.os.SystemClock.elapsedRealtime() - leftAt else 0L
-        val skip = skipReturnReload
-        leftAt = 0; skipReturnReload = false
-        if (away >= RETURN_RELOAD_MS && !skip) safeReload()   // background for 25+ minutes -> return: exactly one full reload (shorter = no reload)
+        leftAt = 0
+        if (away >= RECOVERY_MIN_AWAY_MS) smartRecover()   // health probe only: healthy page = nothing happens, no reload however long we were away
     }
     private fun checkForEchoUpdate() {
         UpdateCheck.run(this) { result -> updatePopup.onResult(result) }
@@ -713,16 +860,18 @@ if(m||w.__echoWasMuted)ap(); w.__echoWasMuted=m; return 'ok'}catch(e){return 'er
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        takeNotifRoute(intent)?.let { pendingRoute = it; applyPendingRoute() }   // warm launch from a notification: navigate inside the running page (queued if it is still loading)
         checkForEchoUpdate()   // singleTask launcher/deep-link opens reuse this Activity
     }
 
     override fun onStop() {
         super.onStop(); updatePopup.onStop(); saveCookie(); EchoService.visible = false; backArmedAt = 0L
         if (leftAt == 0L) leftAt = android.os.SystemClock.elapsedRealtime()
+        main.removeCallbacks(probeRetryRun); main.removeCallbacks(probeTimeoutRun); probeToken++   // a probe must not outlive the visit; the next return starts a fresh one
         web.keepAlive = true   // the page is the only Radio player: it must keep running (never paused) while ECHO is off screen
         EchoService.instance?.refresh()
     }
-    override fun onDestroy() { if (instance === this) { instance = null; EchoService.muted = false; EchoService.instance?.refresh() }; try { unregisterReceiver(dlDone) } catch (e: Exception) {}; main.removeCallbacks(dlPoll); if (::dlOverlay.isInitialized) blobDl.abortAll("app closed"); updatePopup.dismiss(); updater.unregister(); pendingWebPerms.forEach { try { it.deny() } catch (e: Exception) {} }; pendingWebPerms.clear(); pendingGeo.forEach { try { it.cb.invoke(it.origin, false, false) } catch (e: Exception) {} }; pendingGeo.clear(); main.removeCallbacks(resetBack); exitToast?.cancel(); root.removeView(web); web.destroy(); super.onDestroy() }
+    override fun onDestroy() { if (instance === this) { instance = null; EchoService.muted = false; EchoService.radioActive = false; EchoService.radioState = "paused"; EchoService.radioTrack = null; EchoService.instance?.refresh() }; try { unregisterReceiver(dlDone) } catch (e: Exception) {}; main.removeCallbacks(dlPoll); if (::dlOverlay.isInitialized) blobDl.abortAll("app closed"); updatePopup.dismiss(); updater.unregister(); pendingWebPerms.forEach { try { it.deny() } catch (e: Exception) {} }; pendingWebPerms.clear(); pendingGeo.forEach { try { it.cb.invoke(it.origin, false, false) } catch (e: Exception) {} }; pendingGeo.clear(); main.removeCallbacks(resetBack); exitToast?.cancel(); root.removeView(web); web.destroy(); super.onDestroy() }
 
     override fun onActivityResult(r: Int, c: Int, d: Intent?) {
         if (r == ApkUpdater.REQ_UNKNOWN_SOURCES) { updater.onSettingsReturn(); return }
