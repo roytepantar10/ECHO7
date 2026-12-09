@@ -80,6 +80,12 @@
         </activity-alias>
         <activity android:name=".IconSettingsActivity" android:exported="false"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density|fontScale" />
+        <!-- FCM: receives push messages and refreshed registration tokens (Phase 2: foundation only, nothing is displayed or sent to the server yet). -->
+        <service android:name=".EchoFirebaseMessagingService" android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
         <service android:name=".EchoService" android:exported="false" android:foregroundServiceType="mediaPlayback|specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Real-time ECHO alerts and background radio" />
         </service>

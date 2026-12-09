@@ -1,4 +1,4 @@
-plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+plugins { id("com.android.application"); id("org.jetbrains.kotlin.android"); id("com.google.gms.google-services") }
 
 // Release signing comes ONLY from these settings (env vars or gradle properties). It must be the SAME keystore for every ECHO release,
 // otherwise Android refuses the update ("package conflicts with an existing package").
@@ -34,4 +34,7 @@ gradle.taskGraph.whenReady {
 }
 
 dependencies {
+    // Firebase Cloud Messaging only (push transport). No Analytics / Auth / Firestore / other Firebase products.
+    implementation(platform("com.google.firebase:firebase-bom:33.1.2"))
+    implementation("com.google.firebase:firebase-messaging")
 }
