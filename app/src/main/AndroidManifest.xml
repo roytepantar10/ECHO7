@@ -80,7 +80,7 @@
         </activity-alias>
         <activity android:name=".IconSettingsActivity" android:exported="false"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density|fontScale" />
-        <!-- FCM: receives push messages and refreshed registration tokens (Phase 2: foundation only, nothing is displayed or sent to the server yet). -->
+        <!-- FCM: receives the server's data-only "sync" wake-up (then the app fetches its own notification list) and refreshed registration tokens (sent to the ECHO server by PushSync). -->
         <service android:name=".EchoFirebaseMessagingService" android:exported="false">
             <intent-filter>
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />

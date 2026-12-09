@@ -620,6 +620,7 @@ fetch(location.origin+'/healthz',{cache:'no-store',credentials:'same-origin',sig
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(dlDone, dlFilter, Context.RECEIVER_EXPORTED) else registerReceiver(dlDone, dlFilter)
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         startForegroundService(Intent(this, EchoService::class.java))
+        PushSync.register(this)   // launch: make sure the server knows this phone's FCM token (background thread, no-op when already done)
 
         root = FrameLayout(this)
         web = newWeb()
@@ -852,8 +853,10 @@ fetch(location.origin+'/healthz',{cache:'no-store',credentials:'same-origin',sig
 
     private fun saveCookie() {
         val u = prefs.getString("url", null) ?: return
-        CookieManager.getInstance().getCookie(u)?.let { prefs.edit().putString("cookie", it).apply() }
+        val live = CookieManager.getInstance().getCookie(u)
+        live?.let { prefs.edit().putString("cookie", it).apply() }
         CookieManager.getInstance().flush()
+        PushSync.onCookieSaved(this, live)   // signed in -> register the FCM token (no-op when done); session gone -> unregister it
     }
 
     // The page in the WebView is the only Radio player; it keeps running while the app is off screen (no native player, no handoff).

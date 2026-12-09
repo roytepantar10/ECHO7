@@ -63,6 +63,7 @@ class EchoService : Service() {
                 .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "echo:wifi").apply { acquire() }
             try { ensureSession() } catch (e: Exception) {}   // a MediaSession problem must never stop the service
             Thread { radioLoop() }.start(); Thread { notifLoop() }.start()
+            PushSync.register(this)   // FCM token -> server (background thread; no-op when already registered for this account)
         }
         return START_STICKY
     }
@@ -159,33 +160,13 @@ class EchoService : Service() {
         }
     }
 
-    // ---- notifications: poll the server's own notification list ----
-    private fun isRead(o: JSONObject) = o.opt("read").let { it == true || (it is Number && it.toInt() != 0) }
-
+    // ---- notifications: polling FALLBACK. The work itself lives in NotifSync.pollOnce (shared with the FCM wake-up). ----
     private fun notifLoop() {
         while (running) {
-            try {
-                val acct = NotifAccount.key(prefs.getString("cookie", null))   // read BEFORE the request, so the answer and the cursor always belong to the same session
-                val c = conn("/api/notifications", 20000)
-                if (acct != null && c.responseCode == 200) {   // 401 (signed out / expired), server errors and no network change nothing: the cursor stays where it was
-                    val arr = JSONObject(c.inputStream.bufferedReader().readText()).getJSONArray("notifications")
-                    val key = "nid_$acct"
-                    // Per-account cursor. Upgrade from the old single "nid": ids are global and only grow, so adopting it once can never hide a newer notification.
-                    val seen = if (prefs.contains(key)) prefs.getLong(key, -1) else prefs.getLong("nid", -1); var max = seen
-                    val fresh = ArrayList<JSONObject>()
-                    for (k in 0 until arr.length()) {
-                        val o = arr.getJSONObject(k); val id = o.getLong("id")
-                        if (id > max) max = id
-                        if (id > seen && !isRead(o)) fresh.add(o)
-                    }
-                    if (seen >= 0 && !visible) fresh.take(5).reversed().forEach {
-                        try { Notifier.show(this, NotificationFormatter.format(it), it.getLong("id")) } catch (e: Exception) {}   // one odd row must not block the others
-                    }
-                    if (max != seen || !prefs.contains(key)) prefs.edit().putLong(key, max).remove("nid").apply()   // an account's first poll only records its latest id: no flood
-                }
-                c.disconnect()
-            } catch (e: Exception) { /* offline / logged out: try again */ }
-            try { Thread.sleep(15000) } catch (e: Exception) {}
+            NotifSync.pollOnce(this)
+            // 15 s while this account has no push registration, 5 minutes once it has. Slept in short slices, so losing the registration (sign-out, new token) brings the fast poll back within seconds.
+            var slept = 0L
+            while (running && slept < NotifSync.interval(this)) { try { Thread.sleep(NotifSync.POLL_FAST_MS) } catch (e: Exception) {}; slept += NotifSync.POLL_FAST_MS }
         }
     }
 }

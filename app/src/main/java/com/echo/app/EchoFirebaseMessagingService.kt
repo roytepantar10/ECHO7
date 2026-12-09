@@ -7,17 +7,19 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 
 /**
- * FCM foundation (Phase 2). It only RECEIVES: it keeps the latest registration token for a later, authenticated sync and
- * inspects incoming messages structurally. It deliberately shows NOTHING and contacts NO server yet: an arbitrary push payload
- * is untrusted, and the real ECHO alert text/destination will come from the server's own notification list (NotificationFormatter).
+ * FCM wake-up. The server sends ONLY a data-only signal {"type":"sync"}: it carries no text. On that signal the app fetches the
+ * server's own notification list (NotifSync.pollOnce) and shows the alerts with the usual NotificationFormatter + Notifier.
+ * Nothing from a push payload is ever displayed, trusted or logged; any other payload is ignored.
+ * A new registration token is stored and sent to the ECHO server by PushSync (authenticated by the session cookie).
  */
 class EchoFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         try {
-            // Saved even when nobody is logged in: the token must survive until a later phase can register it with an ECHO session.
+            // Saved even when nobody is logged in: it is registered as soon as an ECHO session exists (PushSync retries on every launch / page load).
             EchoPushToken.save(applicationContext, token)
             debug("new FCM token stored (length=${token.length}); server sync pending")
+            PushSync.register(applicationContext)
         } catch (e: Exception) { warn("could not store FCM token", e) }
     }
 
@@ -27,13 +29,13 @@ class EchoFirebaseMessagingService : FirebaseMessagingService() {
             val hasNotificationPart = message.notification != null
             // Only counts are logged: never payload values (they may carry private message text), never the sender id or token.
             debug("FCM message received (dataKeys=$keys, notificationPart=$hasNotificationPart)")
-            if (keys == 0) return   // empty / notification-only: nothing for ECHO to act on
-            // Phase 3+ will decide what a valid ECHO push means. Until then nothing from the payload is displayed or trusted.
+            if (message.data["type"] != "sync") return   // only the server's wake-up signal is acted on; everything else is ignored
+            NotifSync.pollOnce(applicationContext)        // synchronous: this already runs on FCM's worker thread; short network timeouts inside
         } catch (e: Exception) { warn("ignored a malformed FCM message", e) }
     }
 
     override fun onDeletedMessages() {
-        // FCM dropped queued messages (too many / too old). Later phases will catch up from the server's notification list.
+        // FCM dropped queued messages (too many / too old). Nothing is lost: the next "sync" signal or the polling fallback reads the server's notification list.
         debug("FCM reported deleted messages")
     }
 
@@ -61,7 +63,7 @@ object EchoPushToken {
     /** The newest token, or null if Firebase has not issued one yet. Never log the returned value. */
     fun latest(c: Context): String? = prefs(c).getString(KEY_TOKEN, null)?.takeIf { it.isNotBlank() }
 
-    /** True while the current token has not yet been registered with the ECHO server (nothing registers it in Phase 2). */
+    /** True while the current token has not yet been registered with the ECHO server (PushSync clears it after an HTTP 200). */
     fun syncNeeded(c: Context): Boolean = prefs(c).getBoolean(KEY_SYNC, false)
 
     fun markSynced(c: Context) { prefs(c).edit().putBoolean(KEY_SYNC, false).apply() }
