@@ -172,6 +172,8 @@ class EchoService : Service() {
 }
 
 object Notifier {
+    private const val CHANNEL = "alerts_v2"
+
     /** Plain alert that just opens ECHO (used by the page bridge). */
     fun show(c: Context, title: String, body: String) = post(c, title, body, null, System.currentTimeMillis().toInt())
 
@@ -181,12 +183,16 @@ object Notifier {
 
     private fun post(c: Context, title: String, body: String, route: String?, id: Int, serverId: Long = 0L) {
         val nm = c.getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("alerts", "ECHO alerts", NotificationManager.IMPORTANCE_HIGH))
+        // A channel's vibration is fixed when it is first created, so the old vibration-less "alerts" channel is replaced by "alerts_v2" (same name for the user).
+        nm.deleteNotificationChannel("alerts")
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, "ECHO alerts", NotificationManager.IMPORTANCE_HIGH).apply {
+            enableVibration(true); vibrationPattern = longArrayOf(0, 250, 150, 250)
+        })
         val pi = if (route == null) PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         else PendingIntent.getActivity(c, id, Intent(c, MainActivity::class.java).setAction(NotifRoute.ACTION_OPEN)
             .putExtra(NotifRoute.EXTRA_ROUTE, route).putExtra(NotifRoute.EXTRA_NID, serverId),   // own request code per notification: one alert never overwrites another's destination
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val b = Notification.Builder(c, "alerts")
+        val b = Notification.Builder(c, CHANNEL)
             .setContentTitle(title).setContentText(body).setSmallIcon(android.R.drawable.stat_notify_chat)
             .setContentIntent(pi).setAutoCancel(true)
         if (body.length > 40 || body.contains('\n')) b.setStyle(Notification.BigTextStyle().bigText(body))   // long broadcasts stay readable when expanded

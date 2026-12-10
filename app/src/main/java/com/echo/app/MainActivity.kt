@@ -863,6 +863,7 @@ fetch(location.origin+'/healthz',{cache:'no-store',credentials:'same-origin',sig
     override fun onStart() {
         super.onStart(); EchoService.visible = true; web.onResume(); web.resumeTimers(); if (EchoService.muted) applyMute(); pushRadioState(); EchoService.instance?.refresh()
         updatePopup.onStart()
+        BatteryGate.check(this)   // asks for Battery = Unrestricted (skippable)
         applyPendingRoute()   // a notification destination that had to wait (page was recovering) opens once ECHO is back on screen
         checkForEchoUpdate()   // every cold launch and every return from background
         val away = if (leftAt > 0) android.os.SystemClock.elapsedRealtime() - leftAt else 0L
