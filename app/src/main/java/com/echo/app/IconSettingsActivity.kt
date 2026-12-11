@@ -55,7 +55,8 @@ class IconSettingsActivity : Activity() {
         Opt("Teal Orbit", "IconTealOrbit", R.mipmap.ic_alt_orbit_fg, "#000000"),
         Opt("Gold", "IconGold", R.mipmap.ic_alt_gold_fg, "#000000"),
         Opt("Sky", "IconSky", R.mipmap.ic_alt_sky_fg, "#E6F4FB"),
-        Opt("Mist", "IconMist", R.mipmap.ic_alt_mist_fg, "#F2F4F6")
+        Opt("Mist", "IconMist", R.mipmap.ic_alt_mist_fg, "#F2F4F6"),
+        Opt("v3", "IconV3", R.mipmap.ic_alt_v3_fg, "#000000")
     )
     private val shortcutId = "echo_custom_icon"
     private val pickCode = 7
