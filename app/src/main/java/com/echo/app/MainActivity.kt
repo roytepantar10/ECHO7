@@ -106,6 +106,13 @@ class MainActivity : Activity() {
                     try { this@MainActivity.startActivity(Intent(this@MainActivity, IconSettingsActivity::class.java)) } catch (e: Exception) {}
             }
         }   // pull-to-refresh -> same guarded reload as the return refresh
+        // Website Profile > Settings > APP SETTINGS: opens the native APP SETTINGS screen. ECHO origin only.
+        @JavascriptInterface fun openAppSettings() {
+            main.post {
+                if (!isFinishing && !isDestroyed && sameSite(web.url))
+                    try { this@MainActivity.startActivity(Intent(this@MainActivity, AppSettingsActivity::class.java)) } catch (e: Exception) {}
+            }
+        }
         // Backup ZIP (and any blob:/data: download): the page hands the bytes over in chunks (see BlobDownload). One-time token per download.
         @JavascriptInterface fun dlBegin(t: String, name: String?, mime: String?, size: Long): Boolean = blobDl.begin(t, name, mime, size)
         @JavascriptInterface fun dlChunk(t: String, b64: String): Boolean = blobDl.chunk(t, b64)
@@ -205,6 +212,14 @@ class MainActivity : Activity() {
     // Only Android 8-9 (API 26-28) needs WRITE_EXTERNAL_STORAGE, asked at the moment of the first download.
     private class Dl(val url: String, val ua: String?, val cd: String?, val mime: String?, val referer: String?)
     private var pendingDl: Dl? = null
+    private lateinit var homeBtn: EchoHomeButton   // floating ECHO button: visible only while the WebView is on a site other than ECHO's own
+    private fun updateHomeBtn(url: String?) {
+        if (!::homeBtn.isInitialized) return
+        val u = try { Uri.parse(url) } catch (e: Exception) { null }
+        val external = u != null && (u.scheme == "http" || u.scheme == "https") && !u.host.isNullOrEmpty() && !sameSite(url)
+        homeBtn.setVisible(external && setup.visibility != View.VISIBLE && !(::updatePopup.isInitialized && updatePopup.isBlocking))
+    }
+    private fun goEchoHome() { homeBtn.setVisible(false); clearHistoryOnFinish = false; loadConfigured(AppConfig.SITE_URL) }
     private lateinit var dlOverlay: DownloadOverlay   // in-app progress cards, created in onCreate before any page (and so any download) exists
     private val blobDl by lazy { BlobDownload(applicationContext, say = { m -> main.post { toast(m) } }, apkTarget = { n, s -> updater.reserveApkFile(n, s) }, onApk = { f -> updater.onApkReady(f) }, ui = dlOverlay) }
     private val dlIds = HashSet<Long>()
@@ -319,8 +334,11 @@ class MainActivity : Activity() {
             getSystemService(DownloadManager::class.java).query(DownloadManager.Query().setFilterById(id))?.use { c ->
                 if (!c.moveToFirst()) { dlOverlay.dismiss("d$id"); return }
                 val title = c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE)) ?: "file"
-                if (c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) == DownloadManager.STATUS_SUCCESSFUL)
+                if (c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) == DownloadManager.STATUS_SUCCESSFUL) {
+                    val dm = getSystemService(DownloadManager::class.java)
+                    DownloadLog.add(this, title, try { dm.getMimeTypeForDownloadedFile(id) } catch (e: Exception) { null }, c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)), try { dm.getUriForDownloadedFile(id)?.toString() } catch (e: Exception) { null })   // history shown in APP SETTINGS > DOWNLOADS
                     dlOverlay.success("d$id", title, "Saved to Downloads", c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)))
+                }
                 else dlOverlay.failure("d$id", title, reasonText(c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))))
             }
         } catch (e: Exception) {}
@@ -611,6 +629,7 @@ fetch(location.origin+'/healthz',{cache:'no-store',credentials:'same-origin',sig
         var webBeforeGate = View.VISIBLE
         updatePopup.onGate = { on ->   // mandatory update gate: ECHO content is not usable behind it; the previous visibility comes back when it lifts
             if (on) { if (web.visibility != View.INVISIBLE) webBeforeGate = web.visibility; web.visibility = View.INVISIBLE } else web.visibility = webBeforeGate
+            updateHomeBtn(if (on) null else web.url)
         }
         // Permanent site: the default URL on every launch. A stale/temporary URL (and its saved cookie) is replaced.
         val staleUrl = prefs.getString("url", null) != AppConfig.SITE_URL
@@ -676,6 +695,7 @@ fetch(location.origin+'/healthz',{cache:'no-store',credentials:'same-origin',sig
         root.addView(web)
         root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         root.addView(setup, FrameLayout.LayoutParams(-1, -1))
+        homeBtn = EchoHomeButton(this, root) { goEchoHome() }   // below the download overlay, above the WebView
         dlOverlay = DownloadOverlay(this, root) { key -> cancelDownload(key) }; updater.overlay = dlOverlay   // added last: drawn above the WebView and the connect screen
         setContentView(root, ViewGroup.LayoutParams(-1, -1))
 
@@ -718,15 +738,17 @@ fetch(location.origin+'/healthz',{cache:'no-store',credentials:'same-origin',sig
             }
             override fun onPageStarted(v: WebView, url: String, f: android.graphics.Bitmap?) {
                 loadFailed = false; main.removeCallbacks(timeoutRun)
-                if (v === web) pageReady = false
+                if (v === web) { pageReady = false; updateHomeBtn(url) }
                 if (v === web && EchoService.radioActive) { EchoService.radioActive = false; EchoService.radioState = "paused"; EchoService.instance?.refresh() }   // new page = old player gone; the new page reports again
                 if (sameSite(url)) main.postDelayed(timeoutRun, 30000)   // slow load: give up after 30s and go through the retry path
             }
+            override fun doUpdateVisitedHistory(v: WebView, url: String, isReload: Boolean) { if (v === web) updateHomeBtn(url) }   // back/forward and in-page navigations
             override fun onPageCommitVisible(v: WebView, url: String) {   // a real navigation / reload replaced the page: blob transfers it was feeding can never finish
                 if (v === web && ::dlOverlay.isInitialized) blobDl.abortAll("page reloaded")
             }
             override fun onPageFinished(v: WebView, url: String) {
                 main.removeCallbacks(timeoutRun); reloading = false
+                if (v === web) updateHomeBtn(url)
                 if (loadFailed) return                      // this is only the error page of a failed load
                 failCount = 0; recovering = false; v.visibility = View.VISIBLE; status.visibility = View.GONE
                 if (clearHistoryOnFinish) { clearHistoryOnFinish = false; v.clearHistory() }

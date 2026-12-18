@@ -199,8 +199,10 @@ document.addEventListener('click',function(e){try{var a=e.target&&e.target.close
                 }
             } else if (s.file != null) {
                 shown = s.file.name
-                MediaScannerConnection.scanFile(ctx, arrayOf(s.file.path), null, null)
+                val fname = s.file.name; val fsize = s.total
+                MediaScannerConnection.scanFile(ctx, arrayOf(s.file.path), null) { _, u -> DownloadLog.add(ctx, fname, try { if (u != null) ctx.contentResolver.getType(u) else null } catch (e: Exception) { null }, fsize, u?.toString()) }   // the scanner hands back the content uri of the file
             }
+            if (s.uri != null) DownloadLog.add(ctx, shown, try { ctx.contentResolver.getType(s.uri) } catch (e: Exception) { null }, s.total, s.uri.toString())
             try { nm.notify(s.id, notif("Download complete", shown, null, true)) } catch (e: Exception) {}
             if (ui != null) ui.success(key(s), shown, "Saved to Downloads", s.total) else say("Saved to Downloads: $shown")
         } catch (e: Exception) { Log.e(TAG, "could not finish saving", e); discard(s); failed(s, "could not finish saving") }
