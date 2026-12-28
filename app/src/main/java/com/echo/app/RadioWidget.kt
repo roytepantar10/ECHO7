@@ -27,7 +27,7 @@ open class RadioWidget : AppWidgetProvider() {
         private val styles = listOf(
             Style(RadioWidget::class.java, R.layout.widget_radio, 24),
             Style(RadioWidgetTop::class.java, R.layout.widget_radio_top, 24),
-            Style(RadioWidgetSide::class.java, R.layout.widget_radio_side, 16),
+            Style(RadioWidgetSide::class.java, R.layout.widget_radio_side, 24),
             Style(RadioWidgetMini::class.java, R.layout.widget_radio_mini, 0),
             Style(RadioWidgetCat::class.java, R.layout.widget_radio_cat, 24))
         private val ui = Handler(Looper.getMainLooper())

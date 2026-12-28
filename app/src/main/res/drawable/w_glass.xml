@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- faint smoke tint keeps white text readable on light wallpapers -->
+    <item><shape><solid android:color="#26000000" /><corners android:radius="28dp" /></shape></item>
+    <!-- glass sheen: bright top-left, clear middle, soft bottom-right -->
+    <item><shape>
+        <gradient android:angle="315" android:startColor="#4DFFFFFF" android:centerColor="#14FFFFFF" android:endColor="#2EFFFFFF" />
+        <corners android:radius="28dp" />
+    </shape></item>
+    <!-- bright rim -->
+    <item><shape><stroke android:width="1dp" android:color="#73FFFFFF" /><corners android:radius="28dp" /></shape></item>
+    <!-- inner edge refraction -->
+    <item android:left="2dp" android:top="2dp" android:right="2dp" android:bottom="2dp">
+        <shape><stroke android:width="1dp" android:color="#1FFFFFFF" /><corners android:radius="26dp" /></shape>
+    </item>
+</layer-list>
