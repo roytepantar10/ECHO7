@@ -31,22 +31,9 @@ class AppSettingsActivity : Activity() {
         listOf(
             Item(R.drawable.ic_set_icon, "App icon", "Change the ECHO icon on your phone") { startActivity(Intent(this, IconSettingsActivity::class.java)) },
             Item(R.drawable.ic_set_download, "Downloads", "Files you downloaded from ECHO") { startActivity(Intent(this, DownloadsActivity::class.java)) },
-            Item(R.drawable.ic_set_widget, "Add widget", "Put ECHO Radio on your home screen") { pickWidget() }
+            Item(R.drawable.ic_set_widget, "Add widget", "Put ECHO Radio on your home screen") { pickWidget(this) }
             // New options go here, e.g. Item(R.drawable.ic_..., "Title", "Short description") { ... }
         )
-    }
-
-    private fun pickWidget() {
-        val styles = listOf(
-            "Classic" to RadioWidget::class.java, "Visualizer top" to RadioWidgetTop::class.java,
-            "Title bottom" to RadioWidgetSide::class.java, "Mini (no visualizer)" to RadioWidgetMini::class.java,
-            "Cute cat" to RadioWidgetCat::class.java)
-        AlertDialog.Builder(this).setTitle("Choose a widget style")
-            .setItems(styles.map { it.first }.toTypedArray()) { _, i ->
-                val m = AppWidgetManager.getInstance(this)
-                val asked = m.isRequestPinAppWidgetSupported && m.requestPinAppWidget(ComponentName(this, styles[i].second), null, null)
-                if (!asked) Toast.makeText(this, "Long-press the home screen > Widgets > ECHO", Toast.LENGTH_LONG).show()
-            }.show()
     }
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
@@ -103,4 +90,18 @@ class AppSettingsActivity : Activity() {
     }
 
     private companion object { const val BG = "#0B0B0C" }
+}
+
+/** Widget style picker, shared by Settings and the Radio widget popup. */
+fun pickWidget(a: Activity) {
+    val styles = listOf(
+        "Classic" to RadioWidget::class.java, "Visualizer top" to RadioWidgetTop::class.java,
+        "Title bottom" to RadioWidgetSide::class.java, "Mini (no visualizer)" to RadioWidgetMini::class.java,
+        "Cute cat" to RadioWidgetCat::class.java)
+    AlertDialog.Builder(a).setTitle("Choose a widget style")
+        .setItems(styles.map { it.first }.toTypedArray()) { _, i ->
+            val m = AppWidgetManager.getInstance(a)
+            val asked = m.isRequestPinAppWidgetSupported && m.requestPinAppWidget(ComponentName(a, styles[i].second), null, null)
+            if (!asked) Toast.makeText(a, "Long-press the home screen > Widgets > ECHO", Toast.LENGTH_LONG).show()
+        }.show()
 }

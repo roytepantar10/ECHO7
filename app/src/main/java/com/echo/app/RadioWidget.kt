@@ -49,6 +49,9 @@ open class RadioWidget : AppWidgetProvider() {
         @Volatile private var running = false
         private var app: Context? = null
 
+        /** True when any Radio widget style is already on a home screen. */
+        fun added(c: Context) = styles.any { ids(c, it).isNotEmpty() }
+
         private fun ids(c: Context, s: Style) = AppWidgetManager.getInstance(c).getAppWidgetIds(ComponentName(c, s.cls))
 
         fun sync(context: Context, track: String? = EchoService.radioTrack) {

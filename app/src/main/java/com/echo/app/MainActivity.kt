@@ -748,7 +748,7 @@ fetch(location.origin+'/healthz',{cache:'no-store',credentials:'same-origin',sig
                 if (v === web && EchoService.radioActive) { EchoService.radioActive = false; EchoService.radioState = "paused"; EchoService.instance?.refresh() }   // new page = old player gone; the new page reports again
                 if (sameSite(url)) main.postDelayed(timeoutRun, 30000)   // slow load: give up after 30s and go through the retry path
             }
-            override fun doUpdateVisitedHistory(v: WebView, url: String, isReload: Boolean) { if (v === web) updateHomeBtn(url) }   // back/forward and in-page navigations
+            override fun doUpdateVisitedHistory(v: WebView, url: String, isReload: Boolean) { if (v === web) { updateHomeBtn(url); if (sameSite(url)) WidgetPrompt.onRoute(this@MainActivity, v) { !updatePopup.isBlocking } } }   // back/forward and in-page navigations
             override fun onPageCommitVisible(v: WebView, url: String) {   // a real navigation / reload replaced the page: blob transfers it was feeding can never finish
                 if (v === web && ::dlOverlay.isInitialized) blobDl.abortAll("page reloaded")
             }
