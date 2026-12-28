@@ -7,7 +7,7 @@ fun cfg(name: String): String? = System.getenv(name) ?: (project.findProperty(na
 android {
     namespace = "com.echo.app"
     compileSdk = 34
-    defaultConfig { applicationId = "com.echo.app"; minSdk = 26; targetSdk = 34; versionCode = 16; versionName = "2.3" }   // versionCode must go UP every release
+    defaultConfig { applicationId = "com.echo.app"; minSdk = 26; targetSdk = 34; versionCode = 18; versionName = "2.5" }   // versionCode must go UP every release
     signingConfigs {
         create("release") {
             val ks = cfg("ECHO_KEYSTORE_FILE")

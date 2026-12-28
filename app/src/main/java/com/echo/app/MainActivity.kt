@@ -87,6 +87,8 @@ class MainActivity : Activity() {
         // Result of the on-return health probe (see probeJs / smartRecover). ECHO origin only; stale probes are ignored by token.
         @JavascriptInterface fun probeResult(token: Int, status: Int) { main.post { if (::web.isInitialized && sameSite(web.url)) onProbeResult(token, status) } }
         // Radio state pushed by the page's own Radio box (see radioJs). This is the ONLY source of the notification / MediaSession play state.
+        @JavascriptInterface fun wantsLevels(): Boolean = RadioWidget.wantsLevels(this@MainActivity)
+        @JavascriptInterface fun radioLevels(csv: String) = RadioWidget.onPageLevels(csv)
         @JavascriptInterface fun radioState(state: String?, active: Boolean, track: String?) {
             main.post {
                 if (isFinishing || isDestroyed || !::web.isInitialized || !sameSite(web.url)) return@post   // ECHO origin only
@@ -445,6 +447,10 @@ if(c==='play'){if(!i.listening&&i.canPlay){box.radioToggle();return 'play'} retu
 if(c==='pause'){if(i.listening){box.radioToggle();return 'pause'} return 'noop'}
 return 'bad'};
 setInterval(function(){bind();report(false)},3000);
+setInterval(function(){try{
+var b=w.EchoAndroid; if(!w.__echoLevels||!b||!b.wantsLevels||!b.wantsLevels())return;
+var l=w.__echoLevels(); if(l)b.radioLevels(l)
+}catch(e){}},100);
 bind(); return 'ok'}catch(e){return 'err'}})()"""
 
     /** Pushes the current mute state into the page. Uses element.muted / YouTube mute, so the user's own volume is never changed
@@ -729,13 +735,13 @@ fetch(location.origin+'/healthz',{cache:'no-store',credentials:'same-origin',sig
         }
         if (Build.VERSION.SDK_INT >= 26) w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)  // keep the page's process alive in background
         w.webViewClient = object : WebViewClient() {
-            // tg:// and t.me links must never be loaded inside the WebView (ERR_UNKNOWN_URL_SCHEME): hand them to Android. Everything else loads as before.
-            override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
-                val u = r.url ?: return false
-                if (!isTelegramUrl(u)) return false
-                main.post { openTelegram(u) }
-                return true
-            }
+            // External links (social apps, mailto:/tel:/sms:, t.me, other sites) are handed to Android; ECHO's own pages stay in the WebView. See handleNavigation.
+            override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean =
+                handleNavigation(r.url, r.isForMainFrame, r.isRedirect)
+            // Legacy overload (API < 24 only; never called on minSdk 26+, kept so both paths share one rule set)
+            @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+            override fun shouldOverrideUrlLoading(v: WebView, url: String): Boolean =
+                handleNavigation(try { Uri.parse(url) } catch (e: Exception) { null }, true, false)
             override fun onPageStarted(v: WebView, url: String, f: android.graphics.Bitmap?) {
                 loadFailed = false; main.removeCallbacks(timeoutRun)
                 if (v === web) { pageReady = false; updateHomeBtn(url) }
@@ -787,6 +793,106 @@ fetch(location.origin+'/healthz',{cache:'no-store',credentials:'same-origin',sig
             }
         }
         return w
+    }
+
+    // ================= External links (Facebook, Instagram, WhatsApp, Gmail, YouTube, any other site, custom schemes) =================
+    // Schemes that always stay inside the WebView (page internals, blob/data downloads handled by BlobDownload).
+    private val inWebViewSchemes = setOf("about", "javascript", "data", "blob", "file", "content", "filesystem", "view-source")
+    private var lastExtUrl: String? = null
+    private var lastExtAt = 0L
+
+    private fun isEchoUrl(u: Uri): Boolean {
+        val h = u.host ?: return false
+        return h.equals(hostOf(prefs.getString("url", null)), ignoreCase = true) || AppConfig.IN_APP_HOSTS.any { it.equals(h, ignoreCase = true) }
+    }
+
+    /** true = the navigation was taken over (launched outside, or swallowed as a duplicate); false = let the WebView load it. */
+    private fun handleNavigation(u: Uri?, mainFrame: Boolean, redirect: Boolean): Boolean {
+        if (u == null) return false
+        val sc = u.scheme?.lowercase() ?: return false
+        if (isTelegramUrl(u)) { main.post { openExternal(u) }; return true }   // same as before: any frame
+        if (sc in inWebViewSchemes) return false
+        if (sc == "http" || sc == "https") {
+            if (!mainFrame) return false            // iframes (YouTube radio player, widgets) always load in place
+            if (isEchoUrl(u)) return false          // ECHO pages, login, internal navigation
+        }
+        // A redirect that left ECHO was cancelled after the page's load had started: clear the load watchdog so it does not reload the page under the user.
+        if (redirect) main.post { main.removeCallbacks(timeoutRun); reloading = false }
+        main.post { openExternal(u) }
+        return true
+    }
+
+    private fun startSafe(i: Intent): Boolean =
+        try { startActivity(i); true } catch (e: ActivityNotFoundException) { false } catch (e: Exception) { false }
+
+    private fun openExternal(u: Uri) {
+        if (isFinishing || isDestroyed) return
+        val key = u.toString(); val now = android.os.SystemClock.elapsedRealtime()
+        if (key == lastExtUrl && now - lastExtAt < 1500) return      // the same link delivered twice (double tap / redirect echo): one launch only
+        lastExtUrl = key; lastExtAt = now
+        if (isTelegramUrl(u)) { openTelegram(u); return }
+        val ok = when (u.scheme?.lowercase()) {
+            "http", "https" ->
+                // Android 11+: only a real (verified) app, never a browser, so the native app opens when it can; otherwise fall through to the browser.
+                (Build.VERSION.SDK_INT >= 30 && startSafe(viewIntent(u).addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER))) || startSafe(viewIntent(u))
+            "intent" -> { openIntentUri(key); return }
+            "mailto", "sms", "smsto", "mms", "mmsto" -> startSafe(Intent(Intent.ACTION_SENDTO, u)) || startSafe(viewIntent(u))
+            "tel" -> startSafe(Intent(Intent.ACTION_DIAL, u)) || startSafe(viewIntent(u))
+            else -> startSafe(viewIntent(u))
+        }
+        if (ok) return
+        webFallback(u)?.let { if (startSafe(viewIntent(it))) return }
+        toast("No app was found to open this link.")
+    }
+
+    /** intent:// links: sanitised (no explicit component / selector / URI grants), then the link's own browser_fallback_url or Play Store. */
+    private fun openIntentUri(s: String) {
+        val i = try { Intent.parseUri(s, Intent.URI_INTENT_SCHEME) } catch (e: Exception) { null }
+        if (i == null) { toast("This link could not be opened."); return }
+        i.addCategory(Intent.CATEGORY_BROWSABLE); i.component = null; i.selector = null
+        i.removeFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+        if (startSafe(i)) return
+        val fb = try { i.getStringExtra("browser_fallback_url")?.let { Uri.parse(it) } } catch (e: Exception) { null }
+        if (fb != null && (fb.scheme == "http" || fb.scheme == "https") && startSafe(viewIntent(fb))) return
+        i.`package`?.let { pkg -> if (startSafe(viewIntent(Uri.parse("market://details?id=$pkg")))) return }
+        toast("No app was found to open this link.")
+    }
+
+    /** Web equivalent of an app-only link, used only when no app can open the original. Query values are kept. */
+    private fun webFallback(u: Uri): Uri? {
+        val sc = u.scheme?.lowercase() ?: return null
+        if (sc == "tg") return telegramWebUrl(u)
+        try {
+            if (sc == "vnd.youtube") {
+                val id = u.schemeSpecificPart.trimStart('/').substringBefore('?').substringBefore('&')
+                return if (id.isNotEmpty()) Uri.parse("https://www.youtube.com/watch?v=$id") else null
+            }
+            if (!u.isHierarchical) return null
+            when (sc) {
+                "whatsapp" -> {
+                    val b = Uri.Builder().scheme("https")
+                    val phone = u.getQueryParameter("phone")?.filter { it.isDigit() }
+                    if (!phone.isNullOrEmpty()) b.authority("wa.me").appendPath(phone) else b.authority("api.whatsapp.com").appendPath("send")
+                    u.getQueryParameter("text")?.let { b.appendQueryParameter("text", it) }
+                    return b.build()
+                }
+                "instagram" -> {
+                    val n = u.getQueryParameter("username")
+                    return Uri.parse(if (u.host == "user" && !n.isNullOrEmpty()) "https://www.instagram.com/${Uri.encode(n)}/" else "https://www.instagram.com/")
+                }
+                "fb" -> {
+                    val id = u.pathSegments.firstOrNull()
+                    return when (u.host) {
+                        "profile" -> if (id != null) Uri.parse("https://www.facebook.com/profile.php?id=${Uri.encode(id)}") else null
+                        "page" -> if (id != null) Uri.parse("https://www.facebook.com/${Uri.encode(id)}") else null
+                        "facewebmodal" -> u.getQueryParameter("href")?.let { Uri.parse(it) }?.takeIf { it.scheme == "https" || it.scheme == "http" }
+                        else -> Uri.parse("https://www.facebook.com/")
+                    }
+                }
+                "market" -> u.getQueryParameter("id")?.let { return Uri.parse("https://play.google.com/store/apps/details?id=${Uri.encode(it)}") }
+            }
+        } catch (e: Exception) {}
+        return null
     }
 
     // ================= Telegram links (tg:// and https://t.me/) =================

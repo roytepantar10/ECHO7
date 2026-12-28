@@ -71,6 +71,7 @@ class EchoService : Service() {
     override fun onDestroy() {
         running = false; instance = null
         try { session?.isActive = false; session?.release() } catch (e: Exception) {}; session = null
+        RadioWidget.sync(this)   // instance is null now: widget falls back to "tap to open"
         lock?.release(); wifi?.release(); super.onDestroy()
     }
 
@@ -107,6 +108,7 @@ class EchoService : Service() {
         val key = "$text|$active|$rs|$muted"
         if (!force && key == shownText) return   // nothing new to show
         shownText = key
+        RadioWidget.sync(this, track)
         try { updateSession(track) } catch (e: Exception) {}
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel("live2", "ECHO live", NotificationManager.IMPORTANCE_LOW))
