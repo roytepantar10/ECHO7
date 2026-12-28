@@ -38,6 +38,8 @@ class RadioWidget : AppWidgetProvider() {
         }
         private var phase = 0f
         private var title: String? = null
+        @Volatile private var running = false
+        private var app: Context? = null
 
         private fun ids(c: Context) = AppWidgetManager.getInstance(c).getAppWidgetIds(ComponentName(c, RadioWidget::class.java))
 
