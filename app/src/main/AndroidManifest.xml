@@ -120,6 +120,22 @@
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/radio_widget_info" />
         </receiver>
+        <receiver android:name=".RadioWidgetTop" android:exported="false" android:label="ECHO Radio · Visualizer top">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/radio_widget_top_info" />
+        </receiver>
+        <receiver android:name=".RadioWidgetSide" android:exported="false" android:label="ECHO Radio · Title bottom">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/radio_widget_side_info" />
+        </receiver>
+        <receiver android:name=".RadioWidgetMini" android:exported="false" android:label="ECHO Radio · Mini">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/radio_widget_mini_info" />
+        </receiver>
+        <receiver android:name=".RadioWidgetCat" android:exported="false" android:label="ECHO Radio · Cat">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/radio_widget_cat_info" />
+        </receiver>
         <service android:name=".EchoService" android:exported="false" android:foregroundServiceType="mediaPlayback|specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Real-time ECHO alerts and background radio" />
         </service>
